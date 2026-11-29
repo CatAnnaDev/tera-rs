@@ -100,6 +100,14 @@ pub struct Config {
     pub proxy: Option<(Ipv4Addr, u16)>,
     pub language_id: i32,
     pub probe: bool,
+    pub login: Option<String>,
+    pub password: Option<String>,
+    pub account_url: String,
+    pub host_explicit: bool,
+    pub update: bool,
+    pub game_root: String,
+    pub hashfile_url: String,
+    pub threads: usize,
 }
 
 impl Config {
@@ -116,14 +124,29 @@ impl Config {
             proxy: None,
             language_id: 1,
             probe: false,
+            login: None,
+            password: None,
+            account_url: "http://218.161.48.90:8090".into(),
+            host_explicit: false,
+            update: false,
+            game_root: String::new(),
+            hashfile_url: "http://218.161.48.90:8090/public/files/hash-file.json".into(),
+            threads: 8,
         };
         let arguments: Vec<String> = std::env::args().collect();
         config.probe = arguments.iter().any(|value| value == "--probe");
+        config.update = arguments.iter().any(|value| value == "--update");
         for pair in arguments.windows(2) {
             match pair[0].as_str() {
                 "--account" => config.account = pair[1].clone(),
                 "--ticket" => config.ticket = pair[1].clone(),
-                "--host" => config.host = pair[1].clone(),
+                "--login" => config.login = Some(pair[1].clone()),
+                "--password" => config.password = Some(pair[1].clone()),
+                "--account-url" => config.account_url = pair[1].clone(),
+                "--host" => {
+                    config.host = pair[1].clone();
+                    config.host_explicit = true;
+                }
                 "--port" => config.port = pair[1].parse().unwrap_or(10001),
                 "--server-name" => config.server_name = pair[1].clone(),
                 "--proxy" => {
@@ -134,6 +157,9 @@ impl Config {
                     }
                 }
                 "--game" => config.game = pair[1].clone(),
+                "--game-root" => config.game_root = pair[1].clone(),
+                "--hashfile-url" => config.hashfile_url = pair[1].clone(),
+                "--threads" => config.threads = pair[1].parse().unwrap_or(8),
                 "--language" => config.language = pair[1].clone(),
                 "--language-id" => config.language_id = pair[1].parse().unwrap_or(1),
                 "--serverlist" => {
@@ -145,6 +171,39 @@ impl Config {
             }
         }
         config
+    }
+
+    fn resolve(&mut self) -> Result<(), String> {
+        let Some(user) = self.login.clone() else {
+            return Ok(());
+        };
+        let password = self.password.clone().unwrap_or_default();
+        logln(&format!("connecting to account {user} ..."));
+        let session = tera_launcher_core::login::login(&self.account_url, &user, &password)?;
+        logln(&format!(
+            "signed in: UserNo={} UserName={} characters=[{}]",
+            session.user_no, session.user_name, session.character_count
+        ));
+        self.account = session.user_no.to_string();
+        self.ticket = session.auth_key;
+        if !self.host_explicit {
+            match tera_launcher_core::login::server_list(&self.account_url) {
+                Ok(servers) => match servers.into_iter().next() {
+                    Some(server) => {
+                        logln(&format!(
+                            "server {} ({}) at {}:{}",
+                            server.name, server.id, server.address, server.port
+                        ));
+                        self.host = server.address;
+                        self.port = server.port;
+                        self.server_name = server.name;
+                    }
+                    None => logln("server list empty, keeping default host/port"),
+                },
+                Err(error) => logln(&format!("server list unavailable: {error}")),
+            }
+        }
+        Ok(())
     }
 
     fn server_list(&self, language: i32, encoding: Encoding) -> Vec<u8> {
@@ -255,7 +314,7 @@ unsafe extern "system" fn window_procedure(
             ));
             if data.dwData == EVENT_SERVER_LIST_REQUEST && payload.len() == 4 {
                 let id = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                logln(&format!("   dernier serveur joue demande = {id}"));
+                logln(&format!("   last played server requested = {id}"));
             }
             if data.dwData >= 1000 {
                 describe_game_state(data.dwData, &payload);
@@ -383,8 +442,64 @@ unsafe fn spawn_game(config: &Config) -> Result<(), String> {
 }
 
 pub fn run() -> Result<(), String> {
-    let config = Config::from_arguments();
+    let mut config = Config::from_arguments();
     open_event_log();
+    config.resolve()?;
+
+    if config.game.is_empty() && !config.game_root.is_empty() {
+        config.game = std::path::Path::new(&config.game_root)
+            .join("Binaries")
+            .join("Tera.exe")
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    if config.update {
+        let root = if !config.game_root.is_empty() {
+            Some(std::path::PathBuf::from(&config.game_root))
+        } else {
+            std::path::Path::new(&config.game)
+                .parent()
+                .and_then(|binaries| binaries.parent())
+                .map(std::path::Path::to_path_buf)
+        };
+        let root = root.ok_or("cannot determine game folder for --update")?;
+        logln(&format!("updating game in {}", root.display()));
+        let start = std::time::Instant::now();
+        let last = std::sync::atomic::AtomicU64::new(0);
+        let report = |snapshot: tera_launcher_core::patch::Snapshot| {
+            let now = start.elapsed().as_millis() as u64;
+            if now.saturating_sub(last.swap(now, std::sync::atomic::Ordering::Relaxed)) < 1000 {
+                return;
+            }
+            let percent = if snapshot.total_bytes > 0 {
+                100.0 * snapshot.downloaded_bytes as f64 / snapshot.total_bytes as f64
+            } else {
+                0.0
+            };
+            logln(&format!(
+                "  {percent:5.1}%  {}/{} files  {:.2}/{:.2} GB  {}",
+                snapshot.files_done,
+                snapshot.total_files,
+                snapshot.downloaded_bytes as f64 / 1e9,
+                snapshot.total_bytes as f64 / 1e9,
+                snapshot.current
+            ));
+        };
+        let stats = tera_launcher_core::patch::run(&root, &config.hashfile_url, config.threads, &|line| logln(line), &report)?;
+        logln(&format!(
+            "update done: {:.2} GB received, {} files, {} resumes, {} failures, {:.0}s",
+            stats.downloaded_bytes as f64 / 1e9,
+            stats.files_done,
+            stats.retries,
+            stats.hash_failures,
+            stats.seconds
+        ));
+        if stats.hash_failures > 0 {
+            logln("some files failed; run --update again to resume");
+        }
+    }
+
     logln(&format!(
         "serving {}:{} as \"{}\" for account {}",
         config.host, config.port, config.server_name, config.account

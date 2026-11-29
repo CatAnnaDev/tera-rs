@@ -163,8 +163,26 @@ impl RefIndex {
         self.backlinks.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    pub fn records_with_id(&self, id: i32) -> Vec<Target> {
+        self.by_id
+            .get(&id)
+            .map(|hits| {
+                hits.iter()
+                    .map(|hit| Target {
+                        sheet: self.sheets[hit.sheet as usize].clone(),
+                        address: hit.address,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn indexed_ids(&self) -> usize {
         self.by_id.len()
+    }
+
+    pub fn backlink_count(&self) -> usize {
+        self.backlinks.values().map(Vec::len).sum()
     }
 
     fn rank(&self, attribute: &str, hits: &mut [SheetRef]) -> usize {

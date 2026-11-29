@@ -2,6 +2,8 @@ use crate::{CompositeEntry, CompositeMapper, MapperError, Result, COMPOSITE_MOD_
 use std::path::{Path, PathBuf};
 use tera_package::package::Package;
 
+const TMM_MOD_PREFIX: &str = "MOD:";
+
 pub struct InstallReport {
     pub container: String,
     pub destination: PathBuf,
@@ -20,23 +22,33 @@ pub fn mapper_path(game: &Path) -> PathBuf {
     game.join("CompositePackageMapper.dat")
 }
 
+fn composite_object_path(folder: &str) -> Option<&str> {
+    folder
+        .strip_prefix(COMPOSITE_MOD_PREFIX)
+        .or_else(|| folder.strip_prefix(TMM_MOD_PREFIX))
+}
+
 pub fn mod_entries(mod_file: &Path) -> Result<Vec<CompositeEntry>> {
     let bytes = std::fs::read(mod_file)?;
     let mut entries = Vec::new();
     let mut offset = 0usize;
     while offset < bytes.len() {
-        let package = Package::parse(&bytes, offset)
-            .map_err(|error| MapperError::Package(error.to_string()))?;
+        while offset < bytes.len() && bytes[offset] == 0 {
+            offset += 1;
+        }
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let package = match Package::parse(&bytes, offset) {
+            Ok(package) => package,
+            Err(_) if !entries.is_empty() => break,
+            Err(error) => return Err(MapperError::Package(error.to_string())),
+        };
         let span = package.span;
         if span == 0 {
             break;
         }
-        if let Some(object_path) = package
-            .summary
-            .folder_name
-            .value
-            .strip_prefix(COMPOSITE_MOD_PREFIX)
-        {
+        if let Some(object_path) = composite_object_path(&package.summary.folder_name.value) {
             let object_path = object_path.to_string();
             let composite_name = object_path
                 .split('.')

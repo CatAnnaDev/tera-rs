@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 pub const BASE: &str = "https://tera-asura.com";
 pub const DATA_CENTER: &str = "EUR";
-pub const CLIENT_VERSION: &str = "Asura 100.02 #91";
-pub const DATA_CENTER_HASH: &str = "bc400568d58d46e0f3dbbabd76b1f8ea";
+pub const CLIENT_VERSION: &str = "Asura 100.02 #92";
+pub const DATA_CENTER_HASH: &str = "3534859dc0fe2b44774743a9636f059a";
 pub const HMAC_KEY_HEX: &str = "dc3ebe3b152c2e79176bd68884aac7204384bb7fe673396c81fd949ef0bb90a8";
 
 const UA: &str =
@@ -48,11 +48,23 @@ fn percent_encode(input: &str) -> String {
 
 #[cfg(test)]
 mod challenge_tests {
-    use super::{get_jhash, percent_encode};
+    use super::{attestation_signature, get_jhash, percent_encode};
 
     #[test]
     fn jhash_matches_reference() {
         assert_eq!(get_jhash(702), 184);
+    }
+
+    #[test]
+    fn attestation_matches_reference_hmac() {
+        assert_eq!(
+            attestation_signature(
+                "TESTNONCE",
+                "Asura 100.02 #92",
+                "3534859dc0fe2b44774743a9636f059a"
+            ),
+            "76a70a980958bfc4db2e10544a8e292d7c003a25d71dacc608af6dc80d019d06"
+        );
     }
 
     #[test]
@@ -64,6 +76,8 @@ mod challenge_tests {
 pub struct Session {
     cookies: BTreeMap<String, String>,
     agent: ureq::Agent,
+    client_version: Option<String>,
+    data_center_hash: Option<String>,
 }
 
 pub struct Authenticated {
@@ -80,7 +94,26 @@ impl Session {
         Self {
             cookies: BTreeMap::new(),
             agent: config.new_agent(),
+            client_version: None,
+            data_center_hash: None,
         }
+    }
+
+    pub fn set_attestation(&mut self, client_version: Option<String>, data_center_hash: Option<String>) {
+        if let Some(version) = client_version {
+            self.client_version = Some(version);
+        }
+        if let Some(hash) = data_center_hash {
+            self.data_center_hash = Some(hash);
+        }
+    }
+
+    fn effective_version(&self) -> &str {
+        self.client_version.as_deref().unwrap_or(CLIENT_VERSION)
+    }
+
+    fn effective_hash(&self) -> &str {
+        self.data_center_hash.as_deref().unwrap_or(DATA_CENTER_HASH)
     }
 
     fn cookie_header(&self) -> String {
@@ -253,14 +286,16 @@ impl Session {
     }
 
     pub fn game_otp_raw(&mut self, osid: i64, nonce: &str, signature: &str) -> Result<Value> {
+        let version = self.effective_version().to_string();
+        let hash = self.effective_hash().to_string();
         self.post_json(
             "/launcher/api/game_otp",
             json!({
                 "osid": osid,
                 "nonce": nonce,
                 "dataCenter": DATA_CENTER,
-                "version": CLIENT_VERSION,
-                "dataCenterHash": DATA_CENTER_HASH,
+                "version": version,
+                "dataCenterHash": hash,
                 "signature": signature,
             }),
         )
@@ -268,7 +303,8 @@ impl Session {
 
     pub fn game_otp(&mut self, osid: i64) -> Result<String> {
         let nonce = self.challenge()?;
-        let signature = data_center_attestation_signature(&nonce);
+        let signature =
+            attestation_signature(&nonce, self.effective_version(), self.effective_hash());
         let otp = self.game_otp_raw(osid, &nonce, &signature)?;
         otp.get("otp")
             .and_then(Value::as_str)
@@ -383,13 +419,13 @@ impl Session {
     }
 }
 
-pub fn data_center_attestation_signature(nonce: &str) -> String {
+pub fn attestation_signature(nonce: &str, client_version: &str, data_center_hash: &str) -> String {
     use sha2::{Digest, Sha256};
     let key: Vec<u8> = (0..HMAC_KEY_HEX.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&HMAC_KEY_HEX[i..i + 2], 16).unwrap())
         .collect();
-    let message = format!("{nonce}|{DATA_CENTER}|{CLIENT_VERSION}|{DATA_CENTER_HASH}");
+    let message = format!("{nonce}|{DATA_CENTER}|{client_version}|{data_center_hash}");
     let mut ikey = [0x36u8; 64];
     let mut okey = [0x5cu8; 64];
     for (i, &k) in key.iter().enumerate() {

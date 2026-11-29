@@ -22,10 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
-/// Valeur reelle du champ `patchVersion` de C_LOGIN_ARBITER, confirmee par
-/// une capture du vrai client (le launcher annonce "Asura 100.02 #91",
-/// mais le client envoie bien 2106 au patch #91, pas 10002).
-pub const PATCH_VERSION: u32 = 2106;
+pub const PATCH_VERSION: u32 = 2107;
 
 /// Comment demarrer le launcher nous-memes s'il ne tourne pas deja. On ne
 /// reimplemente jamais son login (captcha) ni sa signature native : on se
@@ -77,11 +74,11 @@ pub fn ensure_launcher_running(
         return Ok(None);
     };
     if cdp_is_up(cdp_host, config.cdp_port) {
-        println!("Asura : launcher deja demarre (port {}), on le reutilise.", config.cdp_port);
+        println!("Asura: launcher already started (port {}), reusing it.", config.cdp_port);
         return Ok(None);
     }
     println!(
-        "Asura : demarrage du launcher ({}) dans la bottle {}...",
+        "Asura: starting the launcher ({}) in bottle {}...",
         config.launcher_exe, config.bottle
     );
     let child = Command::new(&config.wine)
@@ -105,7 +102,7 @@ pub fn ensure_launcher_running(
     while !cdp_is_up(cdp_host, config.cdp_port) {
         if start.elapsed() > ready_timeout {
             bail!(
-                "le launcher ne repond pas sur le port {} apres {:?} ; verifie qu'il demarre bien (fenetre visible ?) et, si tu etais deja connecte avec ce compte, que la session n'a pas expire (il faudra alors te reconnecter une fois a la main)",
+                "the launcher is not responding on port {} after {:?}; check it starts properly (window visible?) and, if you were already logged in with this account, that the session hasn't expired (you'll then need to log in once by hand)",
                 config.cdp_port,
                 ready_timeout
             );
@@ -181,7 +178,7 @@ fn connect_launcher_cdp(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Res
     let list_url = format!("http://{cdp_host}:{cdp_port}/json/list");
     let body = ureq::get(&list_url)
         .call()
-        .with_context(|| format!("impossible de joindre le port de debug du launcher ({list_url}) ; verifie qu'il tourne avec --remote-debugging-port={cdp_port}"))?
+        .with_context(|| format!("cannot reach the launcher debug port ({list_url}); check it's running with --remote-debugging-port={cdp_port}"))?
         .body_mut()
         .read_to_string()
         .context("lecture de /json/list")?;
@@ -189,13 +186,13 @@ fn connect_launcher_cdp(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Res
     let page = pages
         .into_iter()
         .find(|p| p.kind == "page" && p.ws_url.is_some())
-        .context("aucune page trouvee sur le port de debug du launcher")?;
+        .context("no page found on the launcher debug port")?;
     if let Some(url) = &page.url {
         if !url.contains("tera-asura.com") {
-            bail!("la page ouverte sur le port de debug ({url}) ne ressemble pas au launcher Asura");
+            bail!("the page open on the debug port ({url}) does not look like the Asura launcher");
         }
     }
-    let ws_url = page.ws_url.context("page sans websocket de debug")?;
+    let ws_url = page.ws_url.context("page without debug websocket")?;
     CdpClient::connect(&ws_url, timeout)
 }
 
@@ -205,6 +202,143 @@ fn connect_launcher_cdp(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Res
 pub fn fetch_relay_server(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Result<Option<String>> {
     let mut client = connect_launcher_cdp(cdp_host, cdp_port, timeout)?;
     fetch_server_address(&mut client)
+}
+
+const HEADLESS_TUNNEL_JS: &str = r#"(async(locale)=>{
+const el=window.launcher&&window.launcher.exitlag;
+if(!el)return JSON.stringify({ok:false,error:"no-bridge"});
+const existing=(typeof window.l2w_getServerList==="function")?window.l2w_getServerList():null;
+if(existing&&/^http:\/\/127\.0\.0\.1/.test(existing))return JSON.stringify({ok:false,error:"game-session-active"});
+const apiKey="3558acb0-a07e-4844-82cb-4f0b47896bfa";
+try{
+let st=await el.status();
+if(!st||!st.started){
+await el.setMode("hook");
+if(!(await el.init(apiKey)))return JSON.stringify({ok:false,error:"init"});
+if(!(await el.load()))return JSON.stringify({ok:false,error:"load"});
+if(!(await el.start()))return JSON.stringify({ok:false,error:"start"});
+}
+const url=new URL("/launcher/api/sls","https://tera-asura.com");
+url.searchParams.set("locale",locale);
+url.searchParams.set("exitLag","on");
+const resp=await fetch(url,{cache:"no-store",signal:AbortSignal.timeout(15000)});
+if(!resp.ok)return JSON.stringify({ok:false,error:"sls-http-"+resp.status});
+const text=await resp.text();
+if(!text||text.length>1048576||/<!DOCTYPE|<!ENTITY/i.test(text))return JSON.stringify({ok:false,error:"sls-bad"});
+const doc=new DOMParser().parseFromString(text,"application/xml");
+if(doc.querySelector("parsererror")||doc.documentElement.tagName!=="serverlist")return JSON.stringify({ok:false,error:"sls-xml"});
+const servers=Array.from(doc.documentElement.children);
+if(!servers.length||servers.length>16||servers.some(e=>e.tagName!=="server"))return JSON.stringify({ok:false,error:"sls-count"});
+const seen=new Set();
+const parsed=servers.map(e=>{
+const field=t=>{const m=Array.from(e.children).filter(c=>c.tagName===t);if(m.length!==1)throw new Error("field:"+t);return m[0];};
+const idStr=(field("id").textContent||"").trim();
+if(!/^\d+$/.test(idStr)||seen.has(idStr))throw new Error("id");
+seen.add(idStr);
+const ipEl=field("ip"),portEl=field("port");
+const address=(ipEl.textContent||"").trim();
+const octets=address.split(".");
+const portStr=(portEl.textContent||"").trim();
+const destPort=Number(portStr);
+if(octets.length!==4||octets.some(o=>!/^(0|[1-9]\d{0,2})$/.test(o)||Number(o)>255)||Number(octets[0])===0||Number(octets[0])===127||Number(octets[0])>=224||!/^\d+$/.test(portStr)||!Number.isInteger(destPort)||destPort<1||destPort>65535)throw new Error("dest");
+return{ipEl,portEl,id:idStr,address,destinationPort:destPort};
+});
+const routes=parsed.map(p=>({address:p.address,port:p.destinationPort}));
+const reserved=await el.reserveRoutes(JSON.stringify(routes));
+if(!Array.isArray(reserved)||reserved.length!==parsed.length||new Set(reserved).size!==reserved.length||reserved.some(p=>!Number.isInteger(p)||p<1||p>65535))return JSON.stringify({ok:false,error:"reserve"});
+parsed.forEach((p,i)=>{p.ipEl.textContent="127.0.0.1";p.portEl.textContent=String(reserved[i]);});
+const localXml=new XMLSerializer().serializeToString(doc);
+const slsUrl=await el.publishSls(localXml);
+const u=new URL(slsUrl);
+if(u.protocol!=="http:"||u.hostname!=="127.0.0.1"||!u.port||!u.pathname.startsWith("/sls/"))return JSON.stringify({ok:false,error:"publish"});
+const endpoints=parsed.map((p,i)=>({id:p.id,host:"127.0.0.1",port:reserved[i]}));
+return JSON.stringify({ok:true,slsUrl,endpoints});
+}catch(err){
+try{await el.releaseRoutes();}catch(e){}
+return JSON.stringify({ok:false,error:""+err});
+}
+})("__LOCALE__")"#;
+
+const EXITLAG_READY_JS: &str = r#"(async()=>{
+const el=window.launcher&&window.launcher.exitlag;
+if(!el)return JSON.stringify({ok:false,error:"no-bridge"});
+try{
+let st=await el.status();
+if(st&&st.started)return JSON.stringify({ok:true});
+await el.setMode("hook");
+if(!(await el.init("3558acb0-a07e-4844-82cb-4f0b47896bfa")))return JSON.stringify({ok:false,error:"init"});
+if(!(await el.load()))return JSON.stringify({ok:false,error:"load"});
+if(!(await el.start()))return JSON.stringify({ok:false,error:"start"});
+st=await el.status();
+return JSON.stringify({ok:!!(st&&st.started)});
+}catch(err){return JSON.stringify({ok:false,error:""+err});}
+})()"#;
+
+/// Attend qu'ExitLag soit `started` avant de monter le tunnel. Au cold-start,
+/// le worker ExitLag met un instant a demarrer et `init` renvoie
+/// « worker failure » ; on relance la sequence init jusqu'a ce que
+/// `status().started` soit vrai.
+///
+/// # Errors
+/// Echoue si le launcher est injoignable en CDP ou si ExitLag ne demarre pas
+/// apres tous les essais.
+pub fn wait_exitlag_ready(cdp_host: &str, cdp_port: u16, attempts: u32, timeout: Duration) -> Result<()> {
+    let mut client = connect_launcher_cdp(cdp_host, cdp_port, timeout)?;
+    let mut last = String::from("inconnu");
+    for attempt in 1..=attempts {
+        if let Value::String(s) = client.evaluate(EXITLAG_READY_JS)? {
+            let parsed: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+            if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(());
+            }
+            last = parsed.get("error").and_then(Value::as_str).unwrap_or("inconnu").to_string();
+        }
+        if attempt < attempts {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+    bail!("ExitLag not started after {attempts} attempts (last state: {last})")
+}
+
+/// Monte le tunnel ExitLag headless via CDP (reserveRoutes+publishSls)
+/// sans lancer le jeu, puis renvoie l'endpoint TCP local (127.0.0.1:port)
+/// vers lequel le relais forwarde le serveur de jeu.
+///
+/// # Errors
+/// Echoue si le launcher est injoignable en CDP ou si le bring-up ExitLag echoue.
+pub fn ensure_headless_tunnel(
+    cdp_host: &str,
+    cdp_port: u16,
+    locale: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    if !locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("locale invalide : {locale:?}");
+    }
+    let mut client = connect_launcher_cdp(cdp_host, cdp_port, timeout)?;
+    let expression = HEADLESS_TUNNEL_JS.replace("__LOCALE__", locale);
+    let raw = match client.evaluate(&expression)? {
+        Value::String(s) => s,
+        other => bail!("reponse CDP inattendue : {other}"),
+    };
+    let parsed: Value = serde_json::from_str(&raw).context("parsing the tunnel bring-up response")?;
+    if !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let error = parsed.get("error").and_then(Value::as_str).unwrap_or("inconnu");
+        if error == "game-session-active" {
+            bail!("an ExitLag game session is already active: close the real game before building the headless tunnel (the launcher has only one session)");
+        }
+        bail!("bring-up ExitLag refuse : {error}");
+    }
+    let endpoint = parsed
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .map(|server| {
+            let host = server.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1");
+            let port = server.get("port").and_then(Value::as_u64).unwrap_or(0);
+            format!("{host}:{port}")
+        });
+    Ok(endpoint.filter(|addr| !addr.ends_with(":0")))
 }
 
 const KEEP_TUNNEL_PATCH: &str = r#"(()=>{
@@ -271,6 +405,31 @@ pub fn exitlag_ping(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Result<
     }
 }
 
+/// Etat du moteur ExitLag via `window.launcher.exitlag.status()`.
+/// Renvoie `(started, mode, loading_progress, driver, library)` ou `None`.
+///
+/// # Errors
+/// Echoue si le launcher est injoignable en CDP.
+pub fn exitlag_status(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Result<Option<(bool, String, u32, bool, bool)>> {
+    let mut client = connect_launcher_cdp(cdp_host, cdp_port, timeout)?;
+    let expr = "(()=>{try{const s=window.launcher.exitlag.status();if(!s)return null;return JSON.stringify({started:!!s.started,mode:String(s.mode||''),loading:s.loadingProgress|0,driver:!!s.driver,library:!!s.library});}catch(e){return null;}})()";
+    match client.evaluate(expr)? {
+        Value::String(s) => {
+            let parsed: Value = serde_json::from_str(&s)?;
+            if parsed.is_null() {
+                return Ok(None);
+            }
+            let started = parsed.get("started").and_then(Value::as_bool).unwrap_or(false);
+            let mode = parsed.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
+            let loading = parsed.get("loading").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let driver = parsed.get("driver").and_then(Value::as_bool).unwrap_or(false);
+            let library = parsed.get("library").and_then(Value::as_bool).unwrap_or(false);
+            Ok(Some((started, mode, loading, driver, library)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Annule `keep_tunnel_alive` : restaure les fonctions ExitLag d'origine et
 /// libere la session (routes + stop). A appeler pour rendre la main au
 /// launcher si l'etat ExitLag est coince.
@@ -297,13 +456,13 @@ pub fn fetch_ticket(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Result<
     let payload: Value = serde_json::from_str(
         result
             .as_str()
-            .context("window.l2w_getOTP()/os_id() n'a pas renvoye une chaine JSON")?,
+            .context("window.l2w_getOTP()/os_id() did not return a JSON string")?,
     )
-    .context("parsing du resultat de l2w_getOTP")?;
+    .context("parsing the l2w_getOTP result")?;
     let otp = payload
         .get("otp")
         .and_then(Value::as_str)
-        .context("l2w_getOTP() a renvoye null : le launcher n'a pas encore fini de detecter le client installe, reessaie une fois le bouton Jouer actif")?
+        .context("l2w_getOTP() returned null: the launcher hasn't finished detecting the installed client yet, retry once the Play button is active")?
         .to_string();
     let osid = payload
         .get("osid")
@@ -311,7 +470,7 @@ pub fn fetch_ticket(cdp_host: &str, cdp_port: u16, timeout: Duration) -> Result<
         .context("window.launcher.os_id() a renvoye null")?
         .to_string();
     let server = fetch_server_address(&mut client)
-        .context("recuperation de l'adresse du relais local (l2w_getServerList)")?;
+        .context("fetching the local relay address (l2w_getServerList)")?;
     Ok(AsuraTicket { osid, otp, server })
 }
 
@@ -326,11 +485,11 @@ struct CdpClient {
 
 impl CdpClient {
     fn connect(ws_url: &str, timeout: Duration) -> Result<Self> {
-        let rest = ws_url.strip_prefix("ws://").context("seul ws:// est supporte (le debug CEF ne chiffre pas)")?;
+        let rest = ws_url.strip_prefix("ws://").context("only ws:// is supported (CEF debug is not encrypted)")?;
         let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".into()));
-        let (host, port) = authority.split_once(':').context("URL sans port")?;
+        let (host, port) = authority.split_once(':').context("URL without port")?;
         let addr = format!("{host}:{port}");
-        let stream = TcpStream::connect(&addr).with_context(|| format!("connexion a {addr}"))?;
+        let stream = TcpStream::connect(&addr).with_context(|| format!("connecting to {addr}"))?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         let reader_stream = stream.try_clone()?;
@@ -442,7 +601,7 @@ impl CdpClient {
             }
             match opcode {
                 0x1 | 0x0 => message.extend_from_slice(&payload),
-                0x8 => bail!("le launcher a ferme la connexion de debug"),
+                0x8 => bail!("the launcher closed the debug connection"),
                 0x9 => self.send_pong(&payload)?,
                 _ => {}
             }

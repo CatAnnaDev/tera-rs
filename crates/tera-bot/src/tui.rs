@@ -17,7 +17,97 @@ use ratatui::Terminal;
 
 pub const QUIT_SENTINEL: &str = "\u{0}quit";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const MAX_TEXT: usize = 600;
+
+fn is_unsafe_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+pub(crate) fn sanitize(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_TEXT));
+    let mut pending_space = false;
+    let mut count = 0usize;
+    for ch in input.chars() {
+        if count >= MAX_TEXT {
+            break;
+        }
+        if ch == ' ' || is_unsafe_char(ch) {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && count > 0 {
+            out.push(' ');
+            count += 1;
+            if count >= MAX_TEXT {
+                break;
+            }
+        }
+        pending_space = false;
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn sanitize_in_place(field: &mut String) {
+    let cleaned = sanitize(field);
+    if *field != cleaned {
+        *field = cleaned;
+    }
+}
+
+pub(crate) fn sanitize_snapshot(s: &mut Snapshot) {
+    for field in [
+        &mut s.name,
+        &mut s.class,
+        &mut s.zone_label,
+        &mut s.auto,
+        &mut s.guardian,
+        &mut s.server,
+        &mut s.guild_name,
+        &mut s.guild_master,
+        &mut s.guild_motd,
+        &mut s.farm_eta,
+    ] {
+        sanitize_in_place(field);
+    }
+    for quest in &mut s.guild_quests {
+        sanitize_in_place(quest);
+    }
+    for entry in &mut s.nearby {
+        sanitize_in_place(&mut entry.name);
+        sanitize_in_place(&mut entry.class);
+        sanitize_in_place(&mut entry.guild);
+    }
+    for entry in &mut s.guild_online {
+        sanitize_in_place(&mut entry.name);
+        sanitize_in_place(&mut entry.class);
+    }
+    for entry in &mut s.members {
+        sanitize_in_place(&mut entry.name);
+    }
+    for entry in &mut s.cooldowns {
+        sanitize_in_place(&mut entry.name);
+    }
+    for entry in &mut s.entities {
+        sanitize_in_place(&mut entry.label);
+    }
+    for entry in &mut s.items {
+        sanitize_in_place(&mut entry.name);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LogKind {
     Info,
     Auto,
@@ -35,7 +125,7 @@ impl LogKind {
         matches!(self, LogKind::Gm | LogKind::Boss | LogKind::Ping | LogKind::Death | LogKind::Watch | LogKind::Zone)
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             LogKind::Info => "info",
             LogKind::Auto => "auto",
@@ -81,7 +171,7 @@ const FILTERS: &[(&str, Option<LogKind>)] = &[
     ("info", Some(LogKind::Info)),
 ];
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct NearbyEntry {
     pub name: String,
     pub class: String,
@@ -95,7 +185,7 @@ pub struct NearbyEntry {
     pub guild: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct GuildEntry {
     pub name: String,
     pub class: String,
@@ -103,27 +193,27 @@ pub struct GuildEntry {
     pub admin: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct MemberEntry {
     pub name: String,
     pub hp_pct: f64,
     pub dead: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct CooldownEntry {
     pub name: String,
     pub remaining: f32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct ItemEntry {
     pub name: String,
     pub amount: i32,
     pub enchant: i32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct EntityEntry {
     pub label: String,
     pub level: i32,
@@ -138,7 +228,7 @@ pub struct EntityEntry {
     pub alive: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct Snapshot {
     pub name: String,
     pub level: u16,
@@ -150,6 +240,7 @@ pub struct Snapshot {
     pub max_mp: u64,
     pub auto: String,
     pub guardian: String,
+    pub guild_quests: Vec<String>,
     pub real_players: usize,
     pub npcs: usize,
     pub gm_near: usize,
@@ -159,6 +250,10 @@ pub struct Snapshot {
     pub ping_rtt: Option<u32>,
     pub ping_jitter: u32,
     pub ping_loss: bool,
+    pub transport_bridge: bool,
+    pub relay_addr: String,
+    pub exitlag_up: bool,
+    pub exitlag_mode: String,
     pub pos_x: f32,
     pub pos_y: f32,
     pub pos_z: f32,
@@ -192,11 +287,13 @@ pub struct Snapshot {
     pub items: Vec<ItemEntry>,
 }
 
+#[derive(Debug)]
 pub enum UiEvent {
     Chat { channel: u32, author: String, text: String },
     Act(String),
     Log { kind: LogKind, text: String },
     State(Box<Snapshot>),
+    Packet { incoming: bool, opcode: u16, name: String, len: u32 },
     Quit,
 }
 
@@ -486,6 +583,8 @@ fn render_loop(event_rx: &Receiver<UiEvent>, input_tx: &Sender<String>, start_ta
             match event {
                 UiEvent::Chat { channel, author, text } => {
                     let (label, color) = channel_label(channel);
+                    let author = sanitize(&author);
+                    let text = sanitize(&text);
                     let mut spans = vec![
                         Span::styled(format!("{} ", clock_now()), Style::default().fg(theme::muted())),
                         Span::styled(format!("{label:>7} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
@@ -501,7 +600,11 @@ fn render_loop(event_rx: &Receiver<UiEvent>, input_tx: &Sender<String>, start_ta
                 }
                 UiEvent::Act(text) => push_log(&mut ui.logs, &mut ui.alerts, LogKind::Info, text, cap),
                 UiEvent::Log { kind, text } => push_log(&mut ui.logs, &mut ui.alerts, kind, text, cap),
-                UiEvent::State(next) => ui.snapshot = *next,
+                UiEvent::State(mut next) => {
+                    sanitize_snapshot(&mut next);
+                    ui.snapshot = *next;
+                }
+                UiEvent::Packet { .. } => {}
                 UiEvent::Quit => running = false,
             }
         }
@@ -598,6 +701,7 @@ fn render_loop(event_rx: &Receiver<UiEvent>, input_tx: &Sender<String>, start_ta
 }
 
 fn push_log(logs: &mut VecDeque<LogEntry>, alerts: &mut VecDeque<LogEntry>, kind: LogKind, text: String, cap: usize) {
+    let text = sanitize(&text);
     let when = clock_now();
     if kind.is_alert() {
         alerts.push_back(LogEntry { when: when.clone(), kind, text: text.clone() });
@@ -688,7 +792,7 @@ fn draw_header(frame: &mut ratatui::Frame, s: &Snapshot, area: Rect) {
     let hp_pct = ratio(s.hp, s.max_hp);
     let mp_pct = ratio(s.mp, s.max_mp);
     let identity = if s.name.is_empty() {
-        "(hors jeu)".to_string()
+        "(offline)".to_string()
     } else if s.class.is_empty() {
         s.name.clone()
     } else {
@@ -710,6 +814,8 @@ fn draw_header(frame: &mut ratatui::Frame, s: &Snapshot, area: Rect) {
         Span::styled(format!("\u{2191}{}/s", fmt_rate(s.net_out_rate)), Style::default().fg(theme::net_out())),
         sep(),
         ping_span(s),
+        sep(),
+        transport_span(s),
     ];
     if s.gm_near > 0 {
         spans.push(Span::styled(format!("  \u{26a0} GM x{}", s.gm_near), Style::default().fg(theme::bad()).add_modifier(Modifier::BOLD | Modifier::RAPID_BLINK)));
@@ -1308,6 +1414,9 @@ fn draw_vitals(frame: &mut ratatui::Frame, s: &Snapshot, area: Rect) {
     if !s.guardian.is_empty() {
         lines.push(Line::from(Span::styled(s.guardian.clone(), Style::default().fg(theme::accent()))));
     }
+    for quest in &s.guild_quests {
+        lines.push(Line::from(Span::styled(quest.clone(), Style::default().fg(theme::good()))));
+    }
     if s.reconnects > 0 {
         lines.push(Line::from(Span::styled(format!("reconnects: {}", s.reconnects), Style::default().fg(theme::muted()))));
     }
@@ -1346,6 +1455,19 @@ fn draw_nearby(frame: &mut ratatui::Frame, snapshot: &Snapshot, area: Rect) {
         Paragraph::new(lines).block(panel(&format!("players nearby ({})", snapshot.nearby.len()), theme::accent())),
         area,
     );
+}
+
+fn transport_span(snapshot: &Snapshot) -> Span<'static> {
+    if snapshot.transport_bridge {
+        let (label, color) = if snapshot.exitlag_up {
+            (format!("ExitLag {}", if snapshot.exitlag_mode.is_empty() { "on" } else { &snapshot.exitlag_mode }), theme::good())
+        } else {
+            ("ExitLag ?".to_string(), theme::warn())
+        };
+        Span::styled(label, Style::default().fg(color))
+    } else {
+        Span::styled("DIRECT (off-bridge)", Style::default().fg(theme::bad()))
+    }
 }
 
 fn ping_span(snapshot: &Snapshot) -> Span<'static> {

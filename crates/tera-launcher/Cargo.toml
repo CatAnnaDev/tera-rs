@@ -17,6 +17,7 @@ name = "tera-memdump"
 path = "src/memdump.rs"
 
 [target.'cfg(windows)'.dependencies]
+tera-launcher-core = { workspace = true }
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

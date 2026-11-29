@@ -9,6 +9,7 @@ mod fun;
 mod gendef;
 mod greet;
 mod heal;
+mod gui;
 mod services;
 mod traffic;
 mod tui;
@@ -32,6 +33,9 @@ static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
 static CHAT_LOG: OnceLock<Mutex<File>> = OnceLock::new();
 static UI_SINK: OnceLock<mpsc::Sender<UiEvent>> = OnceLock::new();
 static RECORD_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+
+const PARCEL_CONTRACT_TYPE: i64 = 8;
+const PARCEL_MAX_ROUNDS: u32 = 20;
 
 fn record_packet(dir: &str, t0: Instant, name: &str, opcode: u16, full: &[u8]) {
     let Some(file) = RECORD_FILE.get() else { return };
@@ -61,7 +65,7 @@ fn decode_hex(s: &str) -> Vec<u8> {
 
 fn replay_capture(path: &PathBuf, opcodes: &OpcodeMap, registry: &Registry) -> Result<()> {
     let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("lecture de la capture {}", path.display()))?;
+        .with_context(|| format!("reading capture {}", path.display()))?;
     let mut total = 0usize;
     let mut decoded = 0usize;
     let mut no_def = 0usize;
@@ -121,15 +125,15 @@ fn replay_capture(path: &PathBuf, opcodes: &OpcodeMap, registry: &Registry) -> R
                             logln!("    . {k} = {v:?}");
                         }
                     }
-                    Err(e) => logln!("[{at:8.3}] {dir} {name} ({opcode}) decodage impossible : {e}"),
+                    Err(e) => logln!("[{at:8.3}] {dir} {name} ({opcode}) cannot decode: {e}"),
                 },
             },
         }
     }
-    logln!("\n{total} paquets : {decoded} decodes, {no_def} sans definition, {unknown_op} opcodes inconnus");
+    logln!("\n{total} packets: {decoded} decoded, {no_def} without definition, {unknown_op} unknown opcodes");
     if !seen_unknown.is_empty() {
         let list: Vec<String> = seen_unknown.iter().map(u16::to_string).collect();
-        logln!("opcodes inconnus (a mapper pour le patch) : {}", list.join(", "));
+        logln!("unknown opcodes (to map for the patch): {}", list.join(", "));
     }
     Ok(())
 }
@@ -206,6 +210,7 @@ struct BotConfig {
     watchdog_zone: Option<bool>,
     afk_reply: Option<String>,
     tui: Option<bool>,
+    gui: Option<bool>,
     log: Option<PathBuf>,
     chat_log: Option<PathBuf>,
     server: Option<String>,
@@ -214,7 +219,10 @@ struct BotConfig {
     asura_osid: Option<i64>,
     asura_native: Option<bool>,
     asura_relay: Option<bool>,
+    asura_headless_tunnel: Option<bool>,
+    asura_locale: Option<String>,
     asura_keep_tunnel: Option<bool>,
+    asura_keep_session: Option<bool>,
     asura_launch: Option<bool>,
     asura_server: Option<String>,
     asura_cdp_host: Option<String>,
@@ -270,12 +278,16 @@ fn apply_config(cli: &mut Cli, config: &BotConfig) {
     take!(refuse_trade_duel);
     take!(watchdog_zone);
     take!(tui);
+    take!(gui);
     take!(commander);
     take!(listen);
     take!(asura_osid);
     take!(asura_native);
     take!(asura_relay);
+    take!(asura_headless_tunnel);
+    take!(asura_locale);
     take!(asura_keep_tunnel);
+    take!(asura_keep_session);
     take!(asura_launch);
     take!(asura_server);
     take!(asura_cdp_host);
@@ -328,79 +340,87 @@ use tera_protocol::Registry;
 #[derive(Parser)]
 #[command(name = "tera-bot", about = "Client TERA headless : handshake, login, liste de personnages")]
 struct Cli {
-    #[arg(long, help = "adresse:port du serveur ; si absent, resolu automatiquement depuis la serverlist")]
+    #[arg(long, help = "server address:port; if absent, resolved automatically from the serverlist")]
     server: Option<String>,
-    #[arg(long, default_value = "https://launcher.tera-europe.net/classicplus/serverlist.json", help = "URL de la serverlist officielle utilisee quand --server est absent")]
+    #[arg(long, default_value = "https://launcher.tera-europe.net/classicplus/serverlist.json", help = "official serverlist URL used when --server is absent")]
     serverlist: String,
-    #[arg(long, help = "nom du serveur a choisir dans la serverlist (sinon le 1er disponible)")]
+    #[arg(long, help = "name of the server to pick from the serverlist (otherwise the first available)")]
     server_name: Option<String>,
-    #[arg(long, default_value = "chat", help = "onglet TUI affiche au demarrage (chat, logs, map, group, network, world, bag, players, guild)")]
+    #[arg(long, default_value = "chat", help = "TUI tab shown at startup (chat, logs, map, group, network, world, bag, players, guild)")]
     tab: String,
-    #[arg(long, help = "insere un tera-proxy (inspection/mods) entre le bot et --server")]
+    #[arg(long, help = "inserts a tera-proxy (inspection/mods) between the bot and --server")]
     proxy: bool,
-    #[arg(long, help = "route la connexion au serveur via un proxy SOCKS5 (ex: 127.0.0.1:1080)")]
+    #[arg(long, help = "routes the server connection through a SOCKS5 proxy (e.g. 127.0.0.1:1080)")]
     socks5: Option<String>,
     #[arg(long, default_value = "41946")]
     account: String,
     #[arg(long, default_value = "0123456789abcdef0123456789abcdef")]
     ticket: String,
-    #[arg(long, help = "lit le ticket BRUT depuis un fichier .bin (capture par le shim)")]
+    #[arg(long, help = "reads the RAW ticket from a .bin file (captured by the shim)")]
     ticket_file: Option<PathBuf>,
-    #[arg(long, help = "connexion navigateur (OAuth) pour obtenir/sauver un refresh_token")]
+    #[arg(long, help = "browser connection (OAuth) to obtain/save a refresh_token")]
     login: bool,
-    #[arg(long, help = "refresh + affiche 'AUTH <compte> <ticket>' et sort (sans se connecter)")]
+    #[arg(long, help = "refreshes + prints 'AUTH <account> <ticket>' and exits (without connecting)")]
     print_ticket: bool,
-    #[arg(long, help = "fichier d'auth (refresh_token + ticket) ; refresh auto avant connexion")]
+    #[arg(long, help = "auth file (refresh_token + ticket); auto-refresh before connecting")]
     auth_file: Option<PathBuf>,
-    #[arg(long, help = "auth Arborea Reborn : refresh le ticket + serveur automatiquement")]
+    #[arg(long, help = "Arborea Reborn auth: refreshes ticket + server automatically")]
     arborea: bool,
-    #[arg(long, help = "login Arborea une seule fois (email/password/captcha) puis sauve le refresh_token")]
+    #[arg(long, help = "Arborea login once (email/password/captcha) then saves the refresh_token")]
     arborea_login: bool,
     #[arg(long)]
     arborea_email: Option<String>,
     #[arg(long)]
     arborea_password: Option<String>,
-    #[arg(long, help = "token captcha (header Captcha du login web)")]
+    #[arg(long, help = "captcha token (Captcha header of the web login)")]
     arborea_captcha: Option<String>,
     #[arg(long, default_value = "tera-arborea-auth.json")]
     arborea_auth_file: PathBuf,
-    #[arg(long, help = "auth Asura : recupere un OTP frais via le VRAI launcher deja lance (port de debug CEF) ; utilise --account (ton id de compte du SITE, pas l'osid) et force patchVersion=2102")]
+    #[arg(long, help = "Asura auth: fetches a fresh OTP via the REAL launcher already running (CEF debug port); uses --account (your SITE account id, not the osid) and forces patchVersion=2102")]
     asura: bool,
-    #[arg(long, default_value = "127.0.0.1", help = "hote du port de debug du launcher Asura")]
+    #[arg(long, default_value = "127.0.0.1", help = "host of the Asura launcher debug port")]
     asura_cdp_host: String,
-    #[arg(long, default_value_t = 9222, help = "port de debug du launcher Asura (lance-le avec --remote-debugging-port=<ce port>)")]
+    #[arg(long, default_value_t = 9222, help = "Asura launcher debug port (run it with --remote-debugging-port=<this port>)")]
     asura_cdp_port: u16,
-    #[arg(long, default_value = "91.142.86.57:7701", help = "serveur de jeu Asura (vu dans la serverlist officielle)")]
+    #[arg(long, default_value = "91.142.86.57:7701", help = "Asura game server (seen in the official serverlist)")]
     asura_server: String,
-    #[arg(long, help = "auth Asura SANS launcher : web-auth (confirme sur le site) + OTP natif")]
+    #[arg(long, help = "Asura auth WITHOUT launcher: web-auth (confirm on the site) + native OTP")]
     asura_native: bool,
-    #[arg(long, help = "transport via le relais local du launcher (127.0.0.1) au lieu de l'IP directe (scrubbee) ; le launcher doit tourner avec --remote-debugging-port")]
+    #[arg(long, help = "transport via the launcher's local relay (127.0.0.1) instead of the direct IP (scrubbed); the launcher must run with --remote-debugging-port")]
     asura_relay: bool,
-    #[arg(long, help = "diagnostic : essaie plusieurs formules de signature sur game_otp puis sort")]
+    #[arg(long, help = "builds the ExitLag tunnel over CDP without launching the game (reserveRoutes+publishSls): launcher alone required, no game window")]
+    asura_headless_tunnel: bool,
+    #[arg(long, default_value = "en", help = "locale passed to the SLS for --asura-headless-tunnel (en=EUR, ru=RUS)")]
+    asura_locale: String,
+    #[arg(long, help = "diagnostic: tries several signature formulas on game_otp then exits")]
     asura_probe_sig: bool,
-    #[arg(long, default_value = "/Users/anna/Library/Application Support/CrossOver/Bottles/tera/drive_c/Games/TERA Asura/TERA/S1Game/S1Data/DataCenter_Final_EUR.dat", help = "chemin du DataCenter EUR pour le probe de signature")]
+    #[arg(long, default_value = "/Users/anna/Library/Application Support/CrossOver/Bottles/tera/drive_c/Games/TERA Asura/TERA/S1Game/S1Data/DataCenter_Final_EUR.dat", help = "EUR DataCenter path for the signature probe")]
     asura_datacenter: String,
     #[arg(long, default_value_t = 1700000001, help = "osid (empreinte machine) envoye a l'API Asura en mode --asura-native")]
     asura_osid: i64,
-    #[arg(long, help = "demarre le launcher Asura tout seul (via Wine) s'il ne repond pas deja sur le port de debug ; le premier login (captcha) reste manuel")]
+    #[arg(long, help = "starts the Asura launcher by itself (via Wine) if it isn't already responding on the debug port; the first login (captcha) stays manual")]
     asura_launch: bool,
-    #[arg(long, help = "neutralise via CDP le demontage du tunnel ExitLag du launcher (releaseRoutes/stop) : fermer le jeu ne coupe plus le relais local, le bot tient 24/7")]
+    #[arg(long, help = "neutralizes via CDP the teardown of the launcher's ExitLag tunnel (releaseRoutes/stop): closing the game no longer cuts the local relay, the bot holds 24/7")]
     asura_keep_tunnel: bool,
-    #[arg(long, help = "restaure les fonctions ExitLag et libere la session (rend la main au launcher si l'etat est coince), puis quitte")]
+    #[arg(long, help = "24/7 mode: does NOT release the ExitLag session when the bot stops (otherwise, by default, the bot returns its session on exit so your real game can take over ExitLag)")]
+    asura_keep_session: bool,
+    #[arg(long, help = "restores the ExitLag functions and frees the session (hands back to the launcher if the state is stuck), then exits")]
     asura_release_tunnel: bool,
-    #[arg(long, help = "chemin de wine (CrossOver) pour --asura-launch ; defaut : wine de CrossOver")]
+    #[arg(long, help = "wine path (CrossOver) for --asura-launch; default: CrossOver's wine")]
     asura_wine: Option<String>,
-    #[arg(long, default_value = "tera", help = "nom de la bottle CrossOver du launcher Asura (le launcher unique garde ouvert sur le compte du bot)")]
+    #[arg(long, default_value = "tera", help = "CrossOver bottle name of the Asura launcher (the single launcher stays open on the bot's account)")]
     asura_bottle: String,
-    #[arg(long, help = "chemin (Unix) de launcher.exe pour --asura-launch ; defaut : deduit de --asura-bottle")]
+    #[arg(long, help = "launcher.exe path (Unix) for --asura-launch; default: derived from --asura-bottle")]
     asura_launcher_exe: Option<String>,
     #[arg(long, default_value = "data/opcodes/protocol.376012.map")]
     opcodes: PathBuf,
     #[arg(long, default_values = ["data/definitions"])]
     definitions: Vec<PathBuf>,
-    #[arg(long, default_value_t = 10002, help = "valeur du CHAMP C_LOGIN_ARBITER (build client)")]
+    #[arg(long, default_value_t = 10002, help = "value of the C_LOGIN_ARBITER FIELD (client build)")]
     patch_version: u32,
-    #[arg(long, default_value_t = 100, help = "patch majeur pour CHOISIR les versions de def (Classic = 100)")]
+    #[arg(long, help = "forces the C_LOGIN_ARBITER patchVersion even in native Asura auth (otherwise asura::PATCH_VERSION)")]
+    build_version: Option<u32>,
+    #[arg(long, default_value_t = 100, help = "major patch to CHOOSE def versions (Classic = 100)")]
     major_patch: u32,
     #[arg(long, default_value_t = 6, help = "6 = EUR")]
     language: u32,
@@ -408,119 +428,123 @@ struct Cli {
     version_a: i64,
     #[arg(long, default_value_t = 376001)]
     version_b: i64,
-    #[arg(long, help = "nom du perso a selectionner (defaut : le premier)")]
+    #[arg(long, help = "do not auto-detect attestation (client version + DataCenter hash) from the installed client")]
+    manual_version: bool,
+    #[arg(long, help = "name of the character to select (default: the first)")]
     character: Option<String>,
-    #[arg(long, help = "mode pocket healer : suit ce joueur de pres et le garde heal en priorite (bot priest)")]
+    #[arg(long, help = "pocket healer mode: closely follows this player and keeps them healed in priority (bot priest)")]
     pocket: Option<String>,
-    #[arg(long, help = "mode farm : active l'attaque et roame vers les mobs proches pour grind la zone tout seul")]
+    #[arg(long, help = "farm mode: enables attacking and roams toward nearby mobs to grind the zone by itself")]
     farm: bool,
-    #[arg(long, help = "broker sniper : scan le Trade Broker par paquets, apprend les prix et snipe les sous-cotes (immobile)")]
+    #[arg(long, help = "broker sniper: scans the Trade Broker by packets, learns prices and snipes underpriced listings (stationary)")]
     broker: bool,
-    #[arg(long, default_value = "data/broker", help = "dossier des donnees broker (template, categories, prix, state)")]
+    #[arg(long, default_value = "data/broker", help = "broker data folder (template, categories, prices, state)")]
     broker_data: String,
-    #[arg(long, help = "broker : achats reels actives au demarrage (sinon simulation)")]
+    #[arg(long, help = "broker: real purchases enabled at startup (otherwise simulation)")]
     broker_arm: bool,
-    #[arg(long, help = "liste les persos a la connexion et demande lequel choisir (prompt avant le TUI)")]
+    #[arg(long, help = "lists characters at connection and asks which to pick (prompt before the TUI)")]
     pick_character: bool,
-    #[arg(long, help = "enregistre tous les paquets (les 2 sens) en JSONL dans ce fichier pour analyse/replay")]
+    #[arg(long, help = "records all packets (both directions) as JSONL in this file for analysis/replay")]
     record: Option<PathBuf>,
-    #[arg(long, help = "mode hors-ligne : relit un JSONL enregistre, redecode chaque paquet avec les defs courantes, puis sort")]
+    #[arg(long, help = "offline mode: replays a recorded JSONL, re-decodes each packet with current defs, then exits")]
     replay: Option<PathBuf>,
-    #[arg(long, help = "genere en live une .def scaffold tera-toolbox pour chaque paquet inconnu/sans definition")]
+    #[arg(long, help = "generates a tera-toolbox scaffold .def live for each unknown/undefined packet")]
     auto_gen_defs: bool,
-    #[arg(long, default_value = "data/definitions", help = "dossier ou ecrire les .def auto-generees")]
+    #[arg(long, default_value = "data/definitions", help = "folder to write auto-generated .def into")]
     defs_out: PathBuf,
-    #[arg(long, default_value_t = 9999, help = "numero de version des .def auto-generees (eleve = prioritaire au chargement)")]
+    #[arg(long, default_value_t = 9999, help = "version number of auto-generated .def (high = prioritized at load)")]
     gen_version: u32,
-    #[arg(long, help = "mode chat interactif : tape des messages, affiche les S_CHAT recus")]
+    #[arg(long, help = "interactive chat mode: type messages, shows received S_CHAT")]
     chat: bool,
-    #[arg(long, help = "interface plein ecran (chat + etat + actions) ; pilote la saisie, canal guilde par defaut")]
+    #[arg(long, help = "fullscreen interface (chat + status + actions); drives input, guild channel by default")]
     tui: bool,
-    #[arg(long, help = "ecrit toute la sortie reseau horodatee dans ce fichier (utile avec --tui)")]
+    #[arg(long, help = "native egui window instead of the terminal TUI; max info, built-in config editor")]
+    gui: bool,
+    #[arg(long, help = "writes all timestamped network output to this file (useful with --tui)")]
     log: Option<PathBuf>,
     #[arg(long, default_value_t = 0, help = "canal de chat par defaut (0=say, 1=party, 2=guild, 3=area)")]
     chat_channel: u32,
-    #[arg(long, default_value = "double.meow", help = "pilote le bot : n'accepte les commandes (whisper) que de ce pseudo (vide = tout le monde)")]
+    #[arg(long, default_value = "double.meow", help = "drives the bot: accepts commands (whisper) only from this nickname (empty = everyone)")]
     commander: String,
-    #[arg(long, default_value = "Candrena,Pholecia", help = "pseudos admin (separes par des virgules) : seuls autorises aux commandes admin")]
+    #[arg(long, default_value = "Candrena,Pholecia", help = "admin nicknames (comma-separated): the only ones allowed admin commands")]
     admins: String,
-    #[arg(long, help = "active l'automatisation des quetes : vanguard + guildquest (relance) + guardian legion + daily credit")]
+    #[arg(long, help = "enables quest automation: vanguard + guildquest (restart) + guardian legion + daily credit")]
     auto: bool,
-    #[arg(long, default_value = "auto", help = "redirige les whisper recus (des non-admins) : auto (admins en ligne, sinon guilde) | whisper (tous les admins) | guild | off")]
+    #[arg(long, default_value = "auto", help = "redirects received whispers (from non-admins): auto (admins online, otherwise guild) | whisper (all admins) | guild | off")]
     whisper_relay: String,
-    #[arg(long, help = "message de bienvenue en guilde quand un membre se connecte")]
+    #[arg(long, help = "guild welcome message when a member connects")]
     greet: bool,
-    #[arg(long, default_value = "Bienvenue {name} !", help = "texte d'accueil ({name} = pseudo du membre)")]
+    #[arg(long, default_value = "Bienvenue {name} !", help = "welcome text ({name} = member nickname)")]
     greet_text: String,
-    #[arg(long, help = "annonce en guilde quand une guild quest est relancee (avec --auto)")]
+    #[arg(long, help = "announces in guild when a guild quest is restarted (with --auto)")]
     announce_gquest: bool,
-    #[arg(long, default_value_t = 0, help = "annonce periodique en guilde toutes les N minutes (0 = off)")]
+    #[arg(long, default_value_t = 0, help = "periodic guild announcement every N minutes (0 = off)")]
     announce_interval: u64,
     #[arg(long, default_value = "", help = "texte de l'annonce periodique")]
     announce_text: String,
-    #[arg(long, help = "webhook Discord : relaie le chat guilde + DM recus vers ce salon")]
+    #[arg(long, help = "Discord webhook: relays guild chat + received DMs to this channel")]
     discord_webhook: Option<String>,
-    #[arg(long, help = "fichier d'historique du chat (horodate, tous canaux)")]
+    #[arg(long, help = "chat history file (timestamped, all channels)")]
     chat_log: Option<PathBuf>,
     #[arg(long, default_value = "tera-bot-state.json", help = "fichier d'etat persistant (boite aux lettres, seen, watchlist, minuteurs)")]
     state: PathBuf,
-    #[arg(long, help = "fichier JSON de noms de zones (map \"id\": \"nom\") pour afficher les zones au lieu des ids")]
+    #[arg(long, help = "zone names JSON file (map \"id\": \"name\") to show zones instead of ids")]
     zones: Option<PathBuf>,
-    #[arg(long, default_value = "", help = "liste de pseudos a surveiller (separes par des virgules) : alerte quand ils se co / apparaissent pres du bot")]
+    #[arg(long, default_value = "", help = "list of nicknames to watch (comma-separated): alerts when they log in / appear near the bot")]
     watch: String,
-    #[arg(long, default_value_t = 5, help = "alerte Discord si le bot reste deconnecte plus de N minutes (0 = off)")]
+    #[arg(long, default_value_t = 5, help = "Discord alert if the bot stays disconnected more than N minutes (0 = off)")]
     heartbeat_down_min: u64,
-    #[arg(long, default_value_t = 300, help = "alerte si le ping depasse N ms ou en cas de perte de paquets (0 = off)")]
+    #[arg(long, default_value_t = 300, help = "alert if ping exceeds N ms or on packet loss (0 = off)")]
     ping_alert_ms: u32,
-    #[arg(long, default_value = "data/boss_npcs.json", help = "base de donnees des boss/marchands (hz:tid -> nom) pour le tracker ; vide pour desactiver")]
+    #[arg(long, default_value = "data/boss_npcs.json", help = "boss/merchant database (hz:tid -> name) for the tracker; empty to disable")]
     boss_db: Option<PathBuf>,
-    #[arg(long, help = "annonce en guilde (+ Discord) quand un boss de monde / marchand suivi apparait")]
+    #[arg(long, help = "announces in guild (+ Discord) when a tracked world boss / merchant appears")]
     boss_alert: bool,
-    #[arg(long, help = "ramasse automatiquement les colis (hors contre-remboursement) et alerte de leur contenu")]
+    #[arg(long, help = "automatically collects parcels (except cash-on-delivery) and alerts on their contents")]
     auto_parcel: bool,
-    #[arg(long, help = "salut auto : rend la salutation (skill 60401301) quand un joueur salue le bot, + commande salut [nom]")]
+    #[arg(long, help = "auto salute: returns the salute (skill 60401301) when a player salutes the bot, + salut [name] command")]
     salute: bool,
-    #[arg(long, default_value_t = 300, help = "intervalle (secondes) de verification de la boite aux colis avec --auto-parcel")]
+    #[arg(long, default_value_t = 300, help = "interval (seconds) for checking the parcel mailbox with --auto-parcel")]
     parcel_interval: u64,
     #[arg(long, help = "fichier CSV ou enregistrer l'historique de ping (timestamp,rtt,jitter,loss)")]
     ping_log: Option<PathBuf>,
     #[arg(long, help = "journal d'activite horodate (morts, changements de zone, deconnexions, pics de latence, colis, boss)")]
     activity_log: Option<PathBuf>,
-    #[arg(long, help = "reconnexion automatique a la deconnexion (garde la session Asura vivante)")]
+    #[arg(long, help = "automatic reconnection on disconnect (keeps the Asura session alive)")]
     reconnect: bool,
-    #[arg(long, help = "ressuscite automatiquement a la mort (+ alerte)")]
+    #[arg(long, help = "automatically resurrects on death (+ alert)")]
     auto_respawn: bool,
-    #[arg(long, help = "refuse auto les contrats non-party (trade/duel) pour ne pas rester bloque")]
+    #[arg(long, help = "auto-declines non-party contracts (trade/duel) to avoid getting stuck")]
     refuse_trade_duel: bool,
-    #[arg(long, help = "alerte si le bot change de zone sans ordre (teleporte par un GM, kick...)")]
+    #[arg(long, help = "alert if the bot changes zone without command (teleported by a GM, kick...)")]
     watchdog_zone: bool,
-    #[arg(long, help = "reponse auto AFK envoyee aux whisper des non-admins (ex: 'je suis AFK, contacte un admin')")]
+    #[arg(long, help = "auto AFK reply sent to non-admin whispers (e.g. 'I am AFK, contact an admin')")]
     afk_reply: Option<String>,
-    #[arg(long, help = "fichier JSON de FAQ : repond automatiquement aux whisper selon des mots-cles (voir services::Faq)")]
+    #[arg(long, help = "FAQ JSON file: auto-replies to whispers based on keywords (see services::Faq)")]
     faq: Option<PathBuf>,
-    #[arg(long, help = "fichier de config JSON (ses valeurs ecrasent les defauts ; pratique pour ne pas tout retaper)")]
+    #[arg(long, help = "JSON config file (its values override defaults; handy to avoid retyping everything)")]
     config: Option<PathBuf>,
-    #[arg(long, help = "active le heal de groupe automatique (le bot doit etre priest)")]
+    #[arg(long, help = "enables automatic group healing (bot must be priest)")]
     heal: bool,
-    #[arg(long, help = "heal aussi les joueurs hors groupe autour (WIP)")]
+    #[arg(long, help = "also heals nearby players outside the group (WIP)")]
     heal_everyone: bool,
-    #[arg(long, default_value_t = 190900, help = "id de base du focus heal (Focus Heal IX pretre)")]
+    #[arg(long, default_value_t = 190900, help = "base id of focus heal (Focus Heal IX priest)")]
     focus_heal_id: u32,
-    #[arg(long, default_value_t = 370200, help = "id de base du healing immersion (Healing Immersion II pretre)")]
+    #[arg(long, default_value_t = 370200, help = "base id of healing immersion (Healing Immersion II priest)")]
     healing_immersion_id: u32,
-    #[arg(long, default_value_t = 85.0, help = "declenche le heal en dessous de ce %% de vie")]
+    #[arg(long, default_value_t = 85.0, help = "triggers heal below this %% of health")]
     hp_limit: f64,
     #[arg(long, default_value_t = 20.0, help = "portee de heal en metres")]
     heal_range: f64,
-    #[arg(long, default_value_t = 2, help = "1er champ 'type' du C_REQUEST_CONTRACT (ajustable via 'itype N'; unk2=type de contrat via 'iunk2 N')")]
+    #[arg(long, default_value_t = 2, help = "first 'type' field of C_REQUEST_CONTRACT (adjustable via 'itype N'; unk2=contract type via 'iunk2 N')")]
     invite_type: i64,
     #[arg(long, default_value_t = 0, help = "secondes d'ecoute (0 = illimite, repond aux pings)")]
     listen: u64,
-    #[arg(long, help = "ne teste que connexion + greeting + handshake (aucun fichier requis)")]
+    #[arg(long, help = "only tests connection + greeting + handshake (no file required)")]
     probe: bool,
-    #[arg(long, help = "envoie le handshake en premier au lieu d'attendre le greeting")]
+    #[arg(long, help = "sends the handshake first instead of waiting for the greeting")]
     send_first: bool,
-    #[arg(long, help = "affiche TOUS les paquets que le bot envoie, en clair, SANS se connecter")]
+    #[arg(long, help = "shows ALL packets the bot sends, in clear, WITHOUT connecting")]
     show: bool,
     #[arg(long, help = "aller-retour parse/re-serialise sur C_CHECK_VERSION reel")]
     roundtrip: bool,
@@ -575,12 +599,12 @@ fn show(
                     vlogln!("           . {k} = {v:?}");
                 }
                 if obj.fields.is_empty() {
-                    vlogln!("           . (aucun champ)");
+                    vlogln!("           . (no field)");
                 }
             }
-            Err(e) => vlogln!("           . decodage impossible : {e}"),
+            Err(e) => vlogln!("           . cannot decode: {e}"),
         },
-        None => vlogln!("           . pas de definition pour {name}"),
+        None => vlogln!("           . no definition for {name}"),
     }
 }
 
@@ -599,8 +623,8 @@ fn send(
     object: &tera_protocol::Object,
     t0: Instant,
 ) -> Result<()> {
-    let def = registry.get(name).with_context(|| format!("definition {name} introuvable"))?;
-    let opcode = opcodes.code(name).with_context(|| format!("opcode {name} introuvable"))?;
+    let def = registry.get(name).with_context(|| format!("definition {name} not found"))?;
+    let opcode = opcodes.code(name).with_context(|| format!("opcode {name} not found"))?;
     let mut bytes = tera_protocol::write(def, opcode, object)?;
     show("->", t0, name, opcode, &bytes[4..], registry, &bytes);
     enc.apply(&mut bytes);
@@ -670,6 +694,59 @@ fn is_disconnect(err: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+fn release_revision_path(bottle: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(format!(
+        "Library/Application Support/CrossOver/Bottles/{bottle}/drive_c/Games/TERA Asura/TERA/Binaries/ReleaseRevision.txt"
+    )))
+}
+
+fn detect_revisions(bottle: &str) -> Option<(i64, i64)> {
+    let text = std::fs::read_to_string(release_revision_path(bottle)?).ok()?;
+    let field = |key: &str| -> Option<i64> {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .and_then(|rest| rest.trim_start_matches(':').trim().parse::<i64>().ok())
+    };
+    let client = field("ClientRevision")?;
+    let share = field("ShareRevision").unwrap_or(client);
+    Some((client, share))
+}
+
+fn detect_client_version(bottle: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = PathBuf::from(home).join(format!(
+        "Library/Application Support/CrossOver/Bottles/{bottle}/drive_c/Games/TERA Asura/TERA/tera_version.txt"
+    ));
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn detect_data_center_hash(datacenter_path: &str) -> Option<String> {
+    use md5::{Digest, Md5};
+    let bytes = std::fs::read(datacenter_path).ok()?;
+    let digest = Md5::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn stamp_delta(stamp: f64, t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() - stamp).max(0.0)
+}
+
+fn disconnect_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "S_PREPARE_RETURN_TO_LOBBY" => "return to lobby prepared by the server (zone exit / soft kick)",
+        "S_RETURN_TO_LOBBY" => "sent back to lobby (end of world session)",
+        "S_PREPARE_EXIT" | "S_EXIT" => "the server requests the client to close",
+        "S_CHECK_VERSION" => "verification de version (mismatch de protocole possible)",
+        "S_NOTIFY_DISCONNECT_BY_LEVEL_LIMIT" => "deconnexion forcee (limite de niveau)",
+        "S_ANNOUNCE_MESSAGE" => "server announcement (maintenance / possible shutdown)",
+        "S_SYSTEM_MESSAGE" => "system message (may carry a kick/ban code)",
+        _ => return None,
+    })
+}
+
 fn reactive_send(
     stream: &mut TcpStream,
     enc: &mut Encrypting,
@@ -682,7 +759,7 @@ fn reactive_send(
     match send(stream, enc, registry, opcodes, name, object, t0) {
         Ok(()) => Ok(false),
         Err(e) if is_disconnect(&e) => {
-            logln!("[{:7.3}] serveur a ferme (ecriture {name})", t0.elapsed().as_secs_f64());
+            logln!("[{:7.3}] server closed (writing {name})", t0.elapsed().as_secs_f64());
             Ok(true)
         }
         Err(e) => Err(e),
@@ -707,8 +784,8 @@ fn resolve_server(url: &str, name: Option<&str>) -> Result<String> {
     let mut resp = ureq::get(url)
         .header("User-Agent", "tera-bot")
         .call()
-        .context("recuperation de la serverlist")?;
-    let doc: ServerListDoc = resp.body_mut().read_json().context("parsing de la serverlist")?;
+        .context("fetching the serverlist")?;
+    let doc: ServerListDoc = resp.body_mut().read_json().context("parsing the serverlist")?;
     let chosen = match name {
         Some(n) => {
             let n = n.to_lowercase();
@@ -720,7 +797,7 @@ fn resolve_server(url: &str, name: Option<&str>) -> Result<String> {
             .find(|s| s.available != 0)
             .or_else(|| doc.servers.first()),
     }
-    .ok_or_else(|| anyhow::anyhow!("aucun serveur trouve dans la serverlist"))?;
+    .ok_or_else(|| anyhow::anyhow!("no server found in the serverlist"))?;
     Ok(format!("{}:{}", chosen.address, chosen.port))
 }
 
@@ -729,17 +806,17 @@ fn probe(server: &str) -> Result<()> {
     logln!("cible {server}");
     let mut stream = match TcpStream::connect(server) {
         Ok(s) => s,
-        Err(e) => { logln!("[{:6.2}s] CONNEXION IMPOSSIBLE : {e}", t0.elapsed().as_secs_f64()); return Ok(()) }
+        Err(e) => { logln!("[{:6.2}s] CANNOT CONNECT: {e}", t0.elapsed().as_secs_f64()); return Ok(()) }
     };
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(25)))?;
-    logln!("[{:6.2}s] TCP connecte", t0.elapsed().as_secs_f64());
+    logln!("[{:6.2}s] TCP connected", t0.elapsed().as_secs_f64());
     let mut greeting = [0u8; 4];
     match stream.read_exact(&mut greeting) {
-        Ok(()) => logln!("[{:6.2}s] GREETING RECU {greeting:02x?}  -> le serveur repond, ce reseau marche", t0.elapsed().as_secs_f64()),
+        Ok(()) => logln!("[{:6.2}s] GREETING RECEIVED {greeting:02x?}  -> server responds, this network works", t0.elapsed().as_secs_f64()),
         Err(e) => {
-            logln!("[{:6.2}s] AUCUN GREETING : {e}", t0.elapsed().as_secs_f64());
-            logln!("           -> le serveur accepte le TCP mais ne parle jamais depuis ce reseau");
+            logln!("[{:6.2}s] NO GREETING: {e}", t0.elapsed().as_secs_f64());
+            logln!("           -> server accepts TCP but never speaks from this network");
             return Ok(());
         }
     }
@@ -749,7 +826,7 @@ fn probe(server: &str) -> Result<()> {
     stream.write_all(hs.second())?;
     let s2 = read_exactly(&mut stream, KEY_LEN)?;
     let _ = (s1, s2);
-    logln!("[{:6.2}s] HANDSHAKE COMPLET -> tout va bien depuis ce reseau", t0.elapsed().as_secs_f64());
+    logln!("[{:6.2}s] HANDSHAKE COMPLETE -> all good from this network", t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -870,7 +947,7 @@ fn print_chat(registry: &Registry, name: &str, packet: &tera_protocol::Packet) {
     let author = object.get("name").and_then(tera_protocol::Value::as_str).unwrap_or("");
     let label = match name {
         "S_WHISPER" | "S_PRIVATE_CHAT" => "chuchote",
-        "S_DUNGEON_EVENT_MESSAGE" | "S_SYSTEM_MESSAGE" => "serveur",
+        "S_DUNGEON_EVENT_MESSAGE" | "S_SYSTEM_MESSAGE" => "server",
         _ => "chat",
     };
     if author.is_empty() {
@@ -903,7 +980,7 @@ struct CharacterSlot {
 fn class_label(class: i64) -> &'static str {
     match class {
         0 => "Warrior",
-        1 => "Lancer",
+        1 => "Launch",
         2 => "Slayer",
         3 => "Berserker",
         4 => "Sorcerer",
@@ -965,12 +1042,12 @@ fn prompt_character(list: &[CharacterSlot]) -> Option<(u64, String)> {
     if list.is_empty() {
         return None;
     }
-    println!("\nPersonnages du compte :");
+    println!("\nAccount characters:");
     for (i, c) in list.iter().enumerate() {
         println!("  [{}] {} - niv {} - {}", i + 1, c.name, c.level, class_label(c.class));
     }
     loop {
-        print!("Choisis un perso (1-{}, Entree = 1) : ", list.len());
+        print!("Pick a character (1-{}, Enter = 1): ", list.len());
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
@@ -1019,7 +1096,7 @@ fn build_outgoing(cli: &Cli, account: &str, ticket_bytes: &[u8]) -> Vec<(&'stati
 }
 
 fn show_all(cli: &Cli, account: &str, opcodes: &OpcodeMap, registry: &Registry, ticket_bytes: &[u8]) -> Result<()> {
-    logln!("=== paquets que le bot ENVOIE (compte={}, ticket={} octets) ===", account, ticket_bytes.len());
+    logln!("=== packets the bot SENDS (account={}, ticket={} bytes) ===", account, ticket_bytes.len());
     let t0 = Instant::now();
     for (name, obj) in build_outgoing(cli, account, ticket_bytes) {
         let def = registry.get(name).with_context(|| format!("def {name}"))?;
@@ -1028,6 +1105,25 @@ fn show_all(cli: &Cli, account: &str, opcodes: &OpcodeMap, registry: &Registry, 
         show("->", t0, name, opcode, &bytes[4..], registry, &bytes);
     }
     Ok(())
+}
+
+struct TunnelReleaseGuard {
+    owns: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    keep: bool,
+    host: String,
+    port: u16,
+}
+
+impl Drop for TunnelReleaseGuard {
+    fn drop(&mut self) {
+        if self.keep || !self.owns.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match asura::release_tunnel(&self.host, self.port, Duration::from_secs(10)) {
+            Ok(_) => eprintln!("Asura: ExitLag session released on bot shutdown (your real game can take over the relay)."),
+            Err(e) => eprintln!("Asura: release on exit failed ({e}); if your game refuses ExitLag, run: tera-bot --asura-release-tunnel"),
+        }
+    }
 }
 
 struct ProxyGuard(Option<std::process::Child>);
@@ -1110,21 +1206,21 @@ fn spawn_proxy(
 fn socks5_connect(proxy: &str, target: &str) -> Result<TcpStream> {
     let proxy_addr = proxy
         .to_socket_addrs()
-        .context("resolution du proxy socks5")?
+        .context("resolving the socks5 proxy")?
         .next()
-        .with_context(|| format!("aucune adresse pour {proxy}"))?;
+        .with_context(|| format!("no address for {proxy}"))?;
     let (host, port) = target
         .rsplit_once(':')
         .with_context(|| format!("cible invalide {target}"))?;
     let port: u16 = port.parse().with_context(|| format!("port invalide {port}"))?;
     let mut stream = TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(10))
-        .with_context(|| format!("connexion au proxy socks5 {proxy}"))?;
+        .with_context(|| format!("connecting to socks5 proxy {proxy}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.write_all(&[0x05, 0x01, 0x00])?;
     let mut method = [0u8; 2];
     stream.read_exact(&mut method)?;
     if method != [0x05, 0x00] {
-        bail!("proxy socks5 refuse le no-auth (reponse {method:02x?})");
+        bail!("socks5 proxy refuses no-auth (response {method:02x?})");
     }
     let mut request = vec![0x05, 0x01, 0x00];
     match host.parse::<std::net::Ipv4Addr>() {
@@ -1135,7 +1231,7 @@ fn socks5_connect(proxy: &str, target: &str) -> Result<TcpStream> {
         Err(_) => {
             let bytes = host.as_bytes();
             if bytes.len() > 255 {
-                bail!("hote trop long pour socks5 : {host}");
+                bail!("host too long for socks5: {host}");
             }
             request.push(0x03);
             request.push(bytes.len() as u8);
@@ -1164,29 +1260,94 @@ fn socks5_connect(proxy: &str, target: &str) -> Result<TcpStream> {
     Ok(stream)
 }
 
-fn main() -> Result<()> {
+fn load_cli() -> Result<Cli> {
     let mut cli = Cli::parse();
     if let Some(path) = cli.config.clone() {
         let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("lecture de la config {}", path.display()))?;
+            .with_context(|| format!("reading config {}", path.display()))?;
         let config: BotConfig = serde_json::from_str(&raw)
             .with_context(|| format!("config JSON invalide : {}", path.display()))?;
         apply_config(&mut cli, &config);
     }
+    Ok(cli)
+}
+
+fn main() -> Result<()> {
+    let cli = load_cli()?;
+    if cli.gui && !cli.show {
+        let (event_tx, handle, input_tx, event_rx) = tui::channels();
+        traffic::set_ui_sink(event_tx);
+        let config_path = cli.config.clone();
+        let bot = thread::spawn(move || {
+            if let Err(err) = bot_main(Some(handle), true) {
+                eprintln!("tera-bot: {err:#}");
+            }
+        });
+        let result = gui::run(event_rx, input_tx, config_path);
+        let _ = bot.join();
+        return result;
+    }
+    bot_main(None, false)
+}
+
+fn bot_main(ui_override: Option<UiHandle>, gui_mode: bool) -> Result<()> {
+    let mut cli = load_cli()?;
+    if !cli.manual_version {
+        if let Some((client, share)) = detect_revisions(&cli.asura_bottle) {
+            logln!(
+                "installed client: ClientRevision={client} ShareRevision={share}; C_CHECK_VERSION={}/{} (if S_INVALID_BUILD_VERSION, sniff the real client)",
+                cli.version_a,
+                cli.version_b
+            );
+            let candidate = cli.opcodes.with_file_name(format!("protocol.{client}.map"));
+            if candidate.exists() {
+                logln!("opcodes: {} (matches the revision)", candidate.display());
+                cli.opcodes = candidate;
+            }
+        }
+    }
     if cli.asura_release_tunnel {
         let out = asura::release_tunnel(&cli.asura_cdp_host, cli.asura_cdp_port, Duration::from_secs(15))
             .context("release_tunnel")?;
-        println!("Asura : tunnel rendu au launcher ({out}). Tu peux relancer ton jeu normalement.");
+        println!("Asura: tunnel returned to the launcher ({out}). You can relaunch your game normally.");
         return Ok(());
     }
     // Garde le launcher qu'on a eventuellement demarre nous-memes en vie
     // jusqu'a la fin (Drop le ferme), succes ou erreur.
     let mut _asura_launcher_guard: Option<asura::LaunchedLauncher> = None;
+    let tunnel_owned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _tunnel_release_guard = TunnelReleaseGuard {
+        owns: tunnel_owned.clone(),
+        keep: cli.asura_keep_session,
+        host: cli.asura_cdp_host.clone(),
+        port: cli.asura_cdp_port,
+    };
+    if !cli.asura_keep_session && (cli.asura_headless_tunnel || cli.asura_relay || cli.asura_native) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let caught = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reg_ok = signal_hook::flag::register(signal_hook::consts::SIGINT, caught.clone()).is_ok()
+            && signal_hook::flag::register(signal_hook::consts::SIGTERM, caught.clone()).is_ok();
+        if reg_ok {
+            let sig_owns = tunnel_owned.clone();
+            let sig_host = cli.asura_cdp_host.clone();
+            let sig_port = cli.asura_cdp_port;
+            std::thread::spawn(move || loop {
+                if caught.load(Relaxed) {
+                    if sig_owns.load(Relaxed) {
+                        let _ = asura::release_tunnel(&sig_host, sig_port, Duration::from_secs(8));
+                        eprintln!("Asura: ExitLag session released (bot shutdown); your real game can take over the relay.");
+                    }
+                    std::process::exit(130);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            });
+        }
+    }
 
     if cli.arborea_login {
-        let email = cli.arborea_email.as_deref().context("--arborea-email requis")?;
-        let password = cli.arborea_password.as_deref().context("--arborea-password requis")?;
-        let captcha = cli.arborea_captcha.as_deref().context("--arborea-captcha requis")?;
+        let email = cli.arborea_email.as_deref().context("--arborea-email required")?;
+        let password = cli.arborea_password.as_deref().context("--arborea-password required")?;
+        let captcha = cli.arborea_captcha.as_deref().context("--arborea-captcha required")?;
         let saved = arborea::login(email, password, captcha)?;
         arborea::save(&cli.arborea_auth_file, &saved)?;
         logln!(
@@ -1208,7 +1369,7 @@ fn main() -> Result<()> {
             fresh
         } else {
             let saved = auth::load(&auth_path).with_context(|| {
-                format!("aucune auth dans {} (relance avec --login)", auth_path.display())
+                format!("no auth in {} (rerun with --login)", auth_path.display())
             })?;
             let fresh = auth::refresh(&auth_path, &saved)?;
             auth::save(&auth_path, &fresh)?;
@@ -1222,7 +1383,7 @@ fn main() -> Result<()> {
         let saved = auth::login()?;
         auth::save(&auth_path, &saved)?;
         logln!(
-            "Connecte en tant que {} (UserNo {}). Auth sauvee dans {}.",
+            "Connected as {} (UserNo {}). Auth saved to {}.",
             saved.account(),
             saved.user_no,
             auth_path.display()
@@ -1234,10 +1395,10 @@ fn main() -> Result<()> {
     let mut asura_session: Option<asura_auth::Session> = None;
     let (account, mut ticket_bytes): (String, Vec<u8>) = if cli.arborea {
         let saved = arborea::load(&cli.arborea_auth_file)?;
-        logln!("Arborea : refresh du ticket...");
+        logln!("Arborea: refreshing ticket...");
         let game = arborea::prepare(&saved, &cli.arborea_auth_file)?;
         logln!(
-            "Arborea : {} (id {}) -> serveur {} (ticket {})",
+            "Arborea: {} (id {}) -> server {} (ticket {})",
             game.display_name, game.name, game.server, game.ticket
         );
         cli.server = Some(game.server);
@@ -1248,16 +1409,16 @@ fn main() -> Result<()> {
         let account = session.web_auth(Duration::from_secs(600))
             .context("web-auth Asura")?;
         if !session.is_osid_verified(cli.asura_osid)? {
-            logln!("Asura : nouvel appareil (osid {}) non verifie pour ce compte.", cli.asura_osid);
+            logln!("Asura: new device (osid {}) not verified for this account.", cli.asura_osid);
             match session.send_osid_code(cli.asura_osid) {
-                Ok(()) => logln!("Asura : un code de verification a ete envoye par email."),
-                Err(e) => logln!("Asura : pas de nouveau code envoye ({e}) ; utilise le dernier code recu par email."),
+                Ok(()) => logln!("Asura: a verification code has been sent by email."),
+                Err(e) => logln!("Asura: no new code sent ({e}); use the last code received by email."),
             }
-            logln!("Asura : entre le code de verification recu par email (puis Entree) :");
+            logln!("Asura: enter the verification code received by email (then Enter):");
             let mut code = String::new();
-            std::io::stdin().read_line(&mut code).context("lecture du code")?;
+            std::io::stdin().read_line(&mut code).context("reading the code")?;
             session.verify_osid(cli.asura_osid, code.trim()).context("verification de l'osid")?;
-            logln!("Asura : osid verifie.");
+            logln!("Asura: osid verified.");
         }
         if cli.asura_probe_sig {
             session.probe_signature(cli.asura_osid, &cli.asura_datacenter)?;
@@ -1282,35 +1443,56 @@ fn main() -> Result<()> {
             };
             _asura_launcher_guard =
                 asura::ensure_launcher_running(&cli.asura_cdp_host, Some(&config), Duration::from_secs(60))
-                    .context("demarrage automatique du launcher dedie au bot")?;
+                    .context("automatic startup of the bot's dedicated launcher")?;
             logln!("Asura : launcher pret (bottle {}, port CDP {})", cli.asura_bottle, cli.asura_cdp_port);
+        }
+        if cli.server.is_none() && cli.asura_headless_tunnel {
+            if let Err(e) = asura::wait_exitlag_ready(&cli.asura_cdp_host, cli.asura_cdp_port, 8, Duration::from_secs(20)) {
+                logln!("Asura: ExitLag not ready yet ({e}); attempting tunnel anyway.");
+            }
+            match asura::ensure_headless_tunnel(&cli.asura_cdp_host, cli.asura_cdp_port, &cli.asura_locale, Duration::from_secs(25)) {
+                Ok(Some(addr)) => { logln!("Asura: headless tunnel up (no game) -> {addr}"); cli.server = Some(addr); tunnel_owned.store(true, std::sync::atomic::Ordering::Relaxed); }
+                Ok(None) => logln!("Asura: headless tunnel unavailable (is the launcher running with --remote-debugging-port?)."),
+                Err(e) => logln!("Asura: headless tunnel failed ({e})."),
+            }
         }
         if cli.server.is_none() && cli.asura_relay {
             match asura::fetch_relay_server(&cli.asura_cdp_host, cli.asura_cdp_port, Duration::from_secs(15)) {
-                Ok(Some(addr)) if addr.starts_with("127.") => { logln!("Asura : relais local du launcher -> {addr}"); cli.server = Some(addr); }
-                Ok(Some(addr)) => logln!("Asura : launcher renvoie un leurre non-local ({addr}) ; le tunnel n'est pas actif (lance Jouer une fois, ferme le JEU en gardant le launcher)."),
-                Ok(None) => logln!("Asura : launcher joint mais pas de relais local actif (lance Jouer une fois pour l'activer)."),
-                Err(e) => logln!("Asura : relais launcher indisponible ({e})."),
+                Ok(Some(addr)) if addr.starts_with("127.") => { logln!("Asura: launcher local relay -> {addr}"); cli.server = Some(addr); }
+                Ok(Some(addr)) => logln!("Asura: launcher returned a non-local decoy ({addr}); the tunnel is not active (click Play once, close the GAME but keep the launcher)."),
+                Ok(None) => logln!("Asura: launcher reached but no active local relay (click Play once to activate it)."),
+                Err(e) => logln!("Asura: launcher relay unavailable ({e})."),
             }
         }
         if cli.asura_keep_tunnel {
             match asura::keep_tunnel_alive(&cli.asura_cdp_host, cli.asura_cdp_port, Duration::from_secs(15)) {
-                Ok(s) => logln!("Asura : tunnel ExitLag maintenu ({s}) ; fermer le jeu ne coupera plus le relais."),
-                Err(e) => logln!("Asura : neutralisation du teardown ExitLag impossible ({e})."),
+                Ok(s) => logln!("Asura: ExitLag tunnel kept alive ({s}); closing the game will no longer cut the relay."),
+                Err(e) => logln!("Asura: could not neutralize ExitLag teardown ({e})."),
             }
         }
         if cli.server.is_none() {
             match session.server_address() {
-                Ok(addr) => { logln!("Asura : serveur (sls) -> {addr}"); cli.server = Some(addr); }
-                Err(e) => { logln!("Asura : sls indisponible ({e}), repli sur {}", cli.asura_server); cli.server = Some(cli.asura_server.clone()); }
+                Ok(addr) => { logln!("Asura: server (sls) -> {addr}"); cli.server = Some(addr); }
+                Err(e) => { logln!("Asura: sls unavailable ({e}), falling back to {}", cli.asura_server); cli.server = Some(cli.asura_server.clone()); }
             }
+        }
+        if !cli.manual_version {
+            let version = detect_client_version(&cli.asura_bottle);
+            let hash = detect_data_center_hash(&cli.asura_datacenter);
+            match (&version, &hash) {
+                (Some(v), Some(h)) => logln!("auto-attestation : version=\"{v}\" dataCenterHash={h}"),
+                (Some(v), None) => logln!("auto-attestation: version=\"{v}\" (DataCenter hash not computed, check --datacenter)"),
+                (None, Some(h)) => logln!("auto-attestation : dataCenterHash={h} (version client non lue)"),
+                (None, None) => logln!("auto-attestation : rien detecte, constantes compilees conservees"),
+            }
+            session.set_attestation(version, hash);
         }
         let otp = session.game_otp(cli.asura_osid)
             .context("game_otp Asura")?;
-        cli.patch_version = asura::PATCH_VERSION;
+        cli.patch_version = cli.build_version.unwrap_or(asura::PATCH_VERSION);
         let name = account.account_name;
         logln!(
-            "Asura natif : compte {} (userId {}) -> serveur {} (otp {} octets, patchVersion {})",
+            "Asura native: account {} (userId {}) -> server {} (otp {} bytes, patchVersion {})",
             name, account.user_id, cli.server.as_deref().unwrap_or("?"), otp.len(), cli.patch_version
         );
         asura_session = Some(session);
@@ -1335,18 +1517,18 @@ fn main() -> Result<()> {
             };
             _asura_launcher_guard =
                 asura::ensure_launcher_running(&cli.asura_cdp_host, Some(&config), Duration::from_secs(60))
-                    .context("demarrage automatique du launcher Asura")?;
+                    .context("automatic startup of the Asura launcher")?;
         }
         logln!(
-            "Asura : demande d'un OTP frais au launcher (port de debug {}:{})...",
+            "Asura: requesting a fresh OTP from the launcher (debug port {}:{})...",
             cli.asura_cdp_host, cli.asura_cdp_port
         );
         let ticket = asura::fetch_ticket(&cli.asura_cdp_host, cli.asura_cdp_port, Duration::from_secs(15))
-            .context("recuperation du ticket Asura via le launcher ; verifie qu'il tourne avec --remote-debugging-port et que le bouton Jouer est actif")?;
-        cli.patch_version = asura::PATCH_VERSION;
+            .context("fetching the Asura ticket via the launcher; check it's running with --remote-debugging-port and the Play button is active")?;
+        cli.patch_version = cli.build_version.unwrap_or(asura::PATCH_VERSION);
         if cli.account == "41946" {
             eprintln!(
-                "Attention : --account est reste a sa valeur par defaut ({}) ; le vrai client envoie l'id de compte du SITE (ex: 65140), pas l'osid ({}). Passe --account <ton id>.",
+                "Warning: --account stayed at its default value ({}); the real client sends the SITE account id (e.g. 65140), not the osid ({}). Pass --account <your id>.",
                 cli.account, ticket.osid
             );
         }
@@ -1358,7 +1540,7 @@ fn main() -> Result<()> {
                 // Tant que le tunnel ExitLag n'est pas reellement etabli, le launcher
                 // renvoie un leurre non-local (ex: 1.2.3.5) qu'on refuse d'utiliser.
                 Some(addr) => {
-                    logln!("Asura : relais local decouvert via le launcher -> {addr}");
+                    logln!("Asura: local relay discovered via the launcher -> {addr}");
                     cli.server = Some(addr);
                 }
                 None => {
@@ -1373,17 +1555,17 @@ fn main() -> Result<()> {
             }
         }
         logln!(
-            "Asura : compte {} (osid {}) -> serveur {} (otp {} octets, patchVersion {})",
+            "Asura: account {} (osid {}) -> server {} (otp {} bytes, patchVersion {})",
             cli.account, ticket.osid, cli.server.as_deref().unwrap_or("?"), ticket.otp.len(), cli.patch_version
         );
         (cli.account.clone(), ticket.otp.into_bytes())
     } else if cli.auth_file.is_some() {
         let saved = auth::load(&auth_path)?;
-        logln!("Refresh du ticket via le refresh_token sauve...");
+        logln!("Refreshing ticket via saved refresh_token...");
         let fresh = auth::refresh(&auth_path, &saved)?;
         auth::save(&auth_path, &fresh)?;
         logln!(
-            "Ticket frais pour {} : {} ({} octets)",
+            "Fresh ticket for {}: {} ({} bytes)",
             fresh.account(),
             fresh.auth_key,
             fresh.auth_key.len()
@@ -1393,7 +1575,7 @@ fn main() -> Result<()> {
         let bytes = match &cli.ticket_file {
             Some(f) => {
                 let b = std::fs::read(f)
-                    .with_context(|| format!("lecture du ticket {}", f.display()))?;
+                    .with_context(|| format!("reading ticket {}", f.display()))?;
                 logln!("ticket lu depuis {} : {} octets bruts", f.display(), b.len());
                 b
             }
@@ -1442,9 +1624,9 @@ fn main() -> Result<()> {
             .create(true)
             .append(true)
             .open(path)
-            .with_context(|| format!("ouverture du fichier d'enregistrement {}", path.display()))?;
+            .with_context(|| format!("opening record file {}", path.display()))?;
         let _ = RECORD_FILE.set(Mutex::new(file));
-        logln!("enregistrement des paquets dans {}", path.display());
+        logln!("recording packets to {}", path.display());
     }
 
     if cli.roundtrip {
@@ -1454,22 +1636,22 @@ fn main() -> Result<()> {
             0x01,0x00,0x00,0x00,0xc1,0xbc,0x05,0x00,
         ];
         let def = registry.get("C_CHECK_VERSION").context("def C_CHECK_VERSION")?;
-        logln!("octets reels du client ({} o) :", real.len());
+        logln!("real client bytes ({} B):", real.len());
         for c in real.chunks(16) { logln!("  {}", c.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")); }
         let obj = tera_protocol::read(def, &real).context("PARSE echoue")?;
         logln!("\nparse -> {obj:?}");
         let reser = tera_protocol::write(def, 19900, &obj).context("re-serialisation echouee")?;
         logln!("\nre-serialise ({} o) :", reser.len());
         for c in reser.chunks(16) { logln!("  {}", c.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")); }
-        logln!("\n=> {}", if reser == real { "IDENTIQUE : l'array se parse ET se re-encode a l'octet pres" } else { "DIFFERENT : il y a un probleme dans la def array" });
+        logln!("\n=> {}", if reser == real { "IDENTIQUE : l'array se parse ET se re-encode a l'octet pres" } else { "DIFFERENT: there is a problem in the def array" });
         return Ok(());
     }
     if cli.server.is_none() {
         let resolved = resolve_server(&cli.serverlist, cli.server_name.as_deref())?;
-        logln!("serveur resolu depuis la serverlist : {resolved}");
+        logln!("server resolved from the serverlist: {resolved}");
         cli.server = Some(resolved);
     }
-    let server = cli.server.clone().expect("serveur resolu");
+    let server = cli.server.clone().expect("server resolved");
     if cli.probe {
         return probe(&server);
     }
@@ -1477,7 +1659,7 @@ fn main() -> Result<()> {
         COMPACT.store(true, Ordering::Relaxed);
     }
     if let Some(path) = &cli.log {
-        let file = File::create(path).with_context(|| format!("creation du log {}", path.display()))?;
+        let file = File::create(path).with_context(|| format!("creating log {}", path.display()))?;
         let _ = LOG_FILE.set(Mutex::new(file));
     }
     if let Some(path) = &cli.chat_log {
@@ -1485,7 +1667,7 @@ fn main() -> Result<()> {
             .create(true)
             .append(true)
             .open(path)
-            .with_context(|| format!("ouverture du log chat {}", path.display()))?;
+            .with_context(|| format!("opening chat log {}", path.display()))?;
         let _ = CHAT_LOG.set(Mutex::new(file));
     }
     let admin_names: Vec<String> = cli
@@ -1508,10 +1690,12 @@ fn main() -> Result<()> {
     let discord = cli.discord_webhook.clone().map(discord::spawn);
 
     let mut tui_thread: Option<thread::JoinHandle<()>> = None;
-    let defer_tui = cli.tui && !cli.show && cli.pick_character && cli.character.is_none();
+    let defer_tui = !gui_mode && cli.tui && !cli.show && cli.pick_character && cli.character.is_none();
     let mut did_prompt = false;
     let mut ui: Option<UiHandle> = None;
-    if cli.tui && !cli.show && !defer_tui {
+    if let Some(handle) = ui_override {
+        ui = Some(handle);
+    } else if cli.tui && !cli.show && !defer_tui {
         let (handle, thread) = start_tui(tui::tab_index(&cli.tab));
         ui = Some(handle);
         tui_thread = Some(thread);
@@ -1522,7 +1706,7 @@ fn main() -> Result<()> {
     if cli.show {
         return Ok(());
     }
-    logln!("\n--- connexion et echange reel ---");
+    logln!("\n--- real connection and exchange ---");
 
     let t0 = Instant::now();
     let mut reconnect_attempt: u32 = 0;
@@ -1533,7 +1717,7 @@ fn main() -> Result<()> {
     let zone_names = services::ZoneNames::load(cli.zones.as_ref());
     let faq = services::Faq::load(cli.faq.as_ref());
     if !faq.is_empty() {
-        logln!("{} regles de FAQ chargees pour les reponses auto", faq.len());
+        logln!("{} FAQ rules loaded for auto-replies", faq.len());
     }
     let item_names = broker::load_items(&PathBuf::from("data/items.json"));
     let mut session_stats = services::SessionStats::default();
@@ -1547,12 +1731,12 @@ fn main() -> Result<()> {
                 if b.has_template() {
                     logln!("broker-buy actif ({})", if cli.broker_arm { "arme" } else { "simu" });
                 } else {
-                    logln!("broker-buy: template manquant dans {} (ouvre le broker une fois pour le capturer)", cli.broker_data);
+                    logln!("broker-buy: missing template in {} (open the broker once to capture it)", cli.broker_data);
                 }
                 Some(b)
             }
             _ => {
-                logln!("broker-buy desactive : opcodes broker absents de la map");
+                logln!("broker-buy disabled: broker opcodes missing from the map");
                 None
             }
         }
@@ -1564,11 +1748,11 @@ fn main() -> Result<()> {
     let mut broker_dialog_sent = false;
     let mut defgen = gendef::DefGen::new(cli.auto_gen_defs, cli.defs_out.clone(), cli.gen_version);
     if cli.auto_gen_defs {
-        logln!("auto-generation des .def manquantes activee -> {}", cli.defs_out.display());
+        logln!("auto-generation of missing .def enabled -> {}", cli.defs_out.display());
     }
     let boss_db = services::BossDb::load(cli.boss_db.as_ref());
     if !boss_db.is_empty() {
-        logln!("{} boss/marchands charges pour le tracker", boss_db.len());
+        logln!("{} bosses/merchants loaded for the tracker", boss_db.len());
     }
     let activity = services::ActivityLog::new(cli.activity_log.clone());
     let ping_csv = services::PingCsv::new(cli.ping_log.clone());
@@ -1597,8 +1781,8 @@ fn main() -> Result<()> {
             });
             let config = asura::LaunchConfig { wine, bottle: cli.asura_bottle.clone(), launcher_exe, cdp_port: cli.asura_cdp_port };
             match asura::ensure_launcher_running(&cli.asura_cdp_host, Some(&config), Duration::from_secs(60)) {
-                Ok(guard) => { _asura_launcher_guard = guard; logln!("[{:7.3}] launcher relance pour la reconnexion", t0.elapsed().as_secs_f64()); }
-                Err(e) => logln!("[{:7.3}] relance du launcher dedie echouee ({e})", t0.elapsed().as_secs_f64()),
+                Ok(guard) => { _asura_launcher_guard = guard; logln!("[{:7.3}] launcher restarted for reconnection", t0.elapsed().as_secs_f64()); }
+                Err(e) => logln!("[{:7.3}] dedicated launcher restart failed ({e})", t0.elapsed().as_secs_f64()),
             }
         }
         if cli.asura_relay {
@@ -1613,12 +1797,12 @@ fn main() -> Result<()> {
         }
         if let Some(session) = asura_session.as_mut() {
             match session.game_otp(cli.asura_osid) {
-                Ok(otp) => { ticket_bytes = otp.into_bytes(); logln!("[{:7.3}] OTP rafraichi pour la reconnexion", t0.elapsed().as_secs_f64()); }
-                Err(e) => { logln!("[{:7.3}] OTP reconnexion echoue ({e}), abandon", t0.elapsed().as_secs_f64()); break 'reconnect; }
+                Ok(otp) => { ticket_bytes = otp.into_bytes(); logln!("[{:7.3}] OTP refreshed for reconnection", t0.elapsed().as_secs_f64()); }
+                Err(e) => { logln!("[{:7.3}] OTP reconnection failed ({e}), giving up", t0.elapsed().as_secs_f64()); break 'reconnect; }
             }
         }
     }
-    let server = cli.server.clone().expect("serveur resolu");
+    let server = cli.server.clone().expect("server resolved");
     let mut user_quit = false;
     let mut proxy_guard = ProxyGuard(None);
     let target = if cli.proxy {
@@ -1630,7 +1814,7 @@ fn main() -> Result<()> {
         server.clone()
     };
     let _ = &proxy_guard;
-    logln!("connexion a {target}");
+    logln!("connecting to {target}");
     let connect_result = match &cli.socks5 {
         Some(proxy) => {
             logln!("via SOCKS5 {proxy}");
@@ -1639,13 +1823,13 @@ fn main() -> Result<()> {
         None => target
             .to_socket_addrs()
             .context("resolution de l'adresse")
-            .and_then(|mut addrs| addrs.next().with_context(|| format!("aucune adresse pour {target}")))
+            .and_then(|mut addrs| addrs.next().with_context(|| format!("no address for {target}")))
             .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).context("connect")),
     };
     let mut stream = match connect_result {
         Ok(stream) => stream,
         Err(e) if cli.reconnect => {
-            logln!("[{:7.3}] connexion echouee ({e}), on reessaie", t0.elapsed().as_secs_f64());
+            logln!("[{:7.3}] connection failed ({e}), retrying", t0.elapsed().as_secs_f64());
             reconnect_attempt += 1;
             continue 'reconnect;
         }
@@ -1653,7 +1837,7 @@ fn main() -> Result<()> {
     };
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    logln!("[{:7.3}] connecte", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] connected", t0.elapsed().as_secs_f64());
     if let Some(since) = disconnected_since.take() {
         let down = since.elapsed();
         downtime_total += down;
@@ -1669,17 +1853,17 @@ fn main() -> Result<()> {
             logln!("[{:7.3}] IP source locale reellement utilisee : {local}", t0.elapsed().as_secs_f64());
             let ip = local.ip();
             let hint = if cli.socks5.is_some() {
-                "via SOCKS5 -> l'IP publique de sortie est celle du proxy, pas celle-ci"
+                "via SOCKS5 -> the public exit IP is the proxy's, not this one"
             } else if ip.to_string().starts_with("10.66.66.") {
-                "= interface WireGuard : la connexion sort bien par le tunnel"
+                "= WireGuard interface: connection exits through the tunnel"
             } else if ip.is_loopback() {
-                "= loopback : connexion detournee localement (relais)"
+                "= loopback: connection redirected locally (relay)"
             } else {
-                "= interface locale directe (pas de tunnel sur cette route)"
+                "= direct local interface (no tunnel on this route)"
             };
             logln!("           {hint}");
         }
-        Err(e) => logln!("[{:7.3}] local_addr indisponible : {e}", t0.elapsed().as_secs_f64()),
+        Err(e) => logln!("[{:7.3}] local_addr unavailable: {e}", t0.elapsed().as_secs_f64()),
     }
     if let Ok(remote) = stream.peer_addr() {
         logln!("[{:7.3}] pair distant (peer) : {remote}", t0.elapsed().as_secs_f64());
@@ -1688,8 +1872,8 @@ fn main() -> Result<()> {
     if cli.send_first {
         logln!("[{:7.3}] mode send-first : on parle en premier (pas d'attente de greeting)", t0.elapsed().as_secs_f64());
     } else {
-        logln!("[{:7.3}] en attente du greeting du serveur (il parle en premier)...", t0.elapsed().as_secs_f64());
-        let greeting = read_exactly(&mut stream, MAGIC.len()).context("greeting du serveur")?;
+        logln!("[{:7.3}] waiting for server greeting (it speaks first)...", t0.elapsed().as_secs_f64());
+        let greeting = read_exactly(&mut stream, MAGIC.len()).context("server greeting")?;
         if greeting != MAGIC {
             bail!("greeting inattendu : {greeting:02x?} (attendu {MAGIC:02x?})");
         }
@@ -1698,20 +1882,20 @@ fn main() -> Result<()> {
     }
 
     let hs = ClientHandshake::new(random_key(), random_key()).with_constants(MODERN);
-    logln!("[{:7.3}] -> cle client 1 ({} o)", t0.elapsed().as_secs_f64(), KEY_LEN);
+    logln!("[{:7.3}] -> client key 1 ({} B)", t0.elapsed().as_secs_f64(), KEY_LEN);
     hexdump("           ", hs.first());
     stream.write_all(hs.first())?;
     let s1: [u8; KEY_LEN] = read_exactly(&mut stream, KEY_LEN)?.try_into().unwrap();
-    logln!("[{:7.3}] <- cle serveur 1", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] <- server key 1", t0.elapsed().as_secs_f64());
     hexdump("           ", &s1);
-    logln!("[{:7.3}] -> cle client 2", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] -> client key 2", t0.elapsed().as_secs_f64());
     hexdump("           ", hs.second());
     stream.write_all(hs.second())?;
     let s2: [u8; KEY_LEN] = read_exactly(&mut stream, KEY_LEN)?.try_into().unwrap();
-    logln!("[{:7.3}] <- cle serveur 2", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] <- server key 2", t0.elapsed().as_secs_f64());
     hexdump("           ", &s2);
     let (mut enc, mut dec): (Encrypting, Decrypting) = hs.finish(&s1, &s2).split();
-    logln!("[{:7.3}] session chiffree etablie", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] encrypted session established", t0.elapsed().as_secs_f64());
 
     let version = tera_protocol::Object::new()
         .with("version", tera_protocol::Value::Array(vec![
@@ -1808,7 +1992,7 @@ fn main() -> Result<()> {
                 }
             }
         });
-        logln!("=== chat interactif : tape un message + Entree (ou !help pour les commandes serveur) ===");
+        logln!("=== interactive chat: type a message + Enter (or !help for server commands) ===");
         Some(rx)
     } else {
         None
@@ -1824,10 +2008,22 @@ fn main() -> Result<()> {
     let mut nearby_players: std::collections::HashMap<u64, NearbyPlayer> = std::collections::HashMap::new();
     let mut spawned_bosses: std::collections::HashMap<u64, BossSpawn> = std::collections::HashMap::new();
     let mut last_parcel = Instant::now() - Duration::from_secs(3600);
+    let parcel_contract_def = tera_protocol::defs::parse(
+        "ref name\nref data\nint32 type\nint64 target\nint32 value\nstring name\nbytes data\n",
+    )
+    .expect("def contract parcel invalide");
+    let parcel_contract_op = opcodes.code("C_REQUEST_CONTRACT").unwrap_or(0);
+    let mut parcel_active = false;
+    let mut parcel_contract_id: i64 = 0;
+    let mut parcel_rounds: u32 = 0;
     let mut guild_info = GuildInfo::default();
     let mut ping_rtt: Option<u32> = None;
     let mut ping_jitter: u32 = 0;
     let mut ping_loss = false;
+    let mut exitlag_up = false;
+    let mut exitlag_mode = String::new();
+    let transport_bridge = server.starts_with("127.");
+    let relay_addr = server.clone();
     let mut last_ping_fetch = Instant::now() - Duration::from_secs(10);
     let mut afk_replied: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let mut faq_replied: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
@@ -1849,6 +2045,11 @@ fn main() -> Result<()> {
     }
     let inactivity_limit = Duration::from_secs(60);
     let mut last_recv = Instant::now();
+    let session_start = Instant::now();
+    let mut recent_packets: std::collections::VecDeque<(f64, String, usize)> =
+        std::collections::VecDeque::with_capacity(33);
+    let mut last_suspicious: Option<(f64, String, String)> = None;
+    let mut disconnect_cause = String::new();
     'session: while keep_alive || Instant::now() < deadline {
         {
             let now = Instant::now();
@@ -1931,16 +2132,32 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if in_world && cli.auto_parcel && opcodes.code("C_LIST_PARCEL").is_some()
+        if in_world && cli.auto_parcel && !parcel_active && parcel_contract_op != 0
             && last_parcel.elapsed() >= Duration::from_secs(cli.parcel_interval.max(30))
         {
             last_parcel = Instant::now();
-            let req = tera_protocol::Object::new()
-                .with("unk1", tera_protocol::Value::Uint(0))
-                .with("page", tera_protocol::Value::Uint(1))
-                .with("filter", tera_protocol::Value::Uint(0));
-            if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_LIST_PARCEL", &req, t0)? {
-                break 'session;
+            parcel_active = true;
+            parcel_rounds = 0;
+            parcel_contract_id = 0;
+            let open = tera_protocol::Object::new()
+                .with("name", tera_protocol::Value::Str(String::new()))
+                .with("data", tera_protocol::Value::Bytes(Vec::new()))
+                .with("type", tera_protocol::Value::Int(PARCEL_CONTRACT_TYPE))
+                .with("target", tera_protocol::Value::Int(0))
+                .with("value", tera_protocol::Value::Int(0));
+            match tera_protocol::write(&parcel_contract_def, parcel_contract_op, &open) {
+                Ok(bytes) => {
+                    if let Err(error) = send_raw(&mut stream, &mut enc, &registry, "C_REQUEST_CONTRACT", bytes, t0) {
+                        if is_disconnect(&error) {
+                            break 'session;
+                        }
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    logln!("[{:7.3}] parcel: failed to open mailbox: {error}", t0.elapsed().as_secs_f64());
+                    parcel_active = false;
+                }
             }
         }
         if (cli.asura_relay || cli.asura_keep_tunnel) && last_ping_fetch.elapsed() >= Duration::from_secs(3) {
@@ -1949,6 +2166,29 @@ fn main() -> Result<()> {
                 match stats {
                     Some((rtt, jitter, loss)) => { ping_rtt = Some(rtt); ping_jitter = jitter; ping_loss = loss; ping_csv.record(rtt, jitter, loss); }
                     None => ping_rtt = None,
+                }
+            }
+            {
+                let status = asura::exitlag_status(&cli.asura_cdp_host, cli.asura_cdp_port, Duration::from_secs(2)).ok().flatten();
+                let (started, mut mode, loading, driver, library) = status
+                    .map(|(s, m, l, d, lib)| (s, m, l, d, lib))
+                    .unwrap_or((false, String::new(), 0, false, false));
+                let carrying = transport_bridge && ping_rtt.is_some();
+                if mode.is_empty() && carrying {
+                    mode = "hook".to_string();
+                }
+                let was_up = exitlag_up;
+                exitlag_up = started || carrying;
+                exitlag_mode = mode.clone();
+                let path = if transport_bridge { format!("bridge ExitLag via {relay_addr}") } else { format!("DIRECT {relay_addr} (hors bridge)") };
+                let rtt_txt = ping_rtt.map(|r| format!("{r}ms jitter {ping_jitter}ms perte {}", if ping_loss { "oui" } else { "non" })).unwrap_or_else(|| "n/a".into());
+                let active = if exitlag_up { "actif" } else { "inactif" };
+                let line = format!(
+                    "[exitlag] transport={path} ({active}) | engine started={started} mode={mode} load={loading}% driver={driver} lib={library} | {rtt_txt}"
+                );
+                logln!("[{:7.3}] {line}", t0.elapsed().as_secs_f64());
+                if exitlag_up != was_up {
+                    if let Some(handle) = &ui { handle.log(tui::LogKind::Ping, line); }
                 }
             }
             if cli.ping_alert_ms > 0 {
@@ -1979,9 +2219,12 @@ fn main() -> Result<()> {
             logln!("[{:7.3}] annonce periodique postee", t0.elapsed().as_secs_f64());
         }
         if let Some(handle) = &ui {
-            if last_state_push.elapsed() >= Duration::from_millis(400) {
+            if last_state_push.elapsed() >= Duration::from_millis(200) {
                 last_state_push = Instant::now();
-                let me = world.player.location;
+                let me = match bot_pos {
+                    Some(p) => tera_world::Vec3 { x: p[0], y: p[1], z: p[2] },
+                    None => world.player.location,
+                };
                 let mut nearby: Vec<tui::NearbyEntry> = nearby_players
                     .values()
                     .map(|p| tui::NearbyEntry {
@@ -2067,6 +2310,7 @@ fn main() -> Result<()> {
                     max_mp: world.player.max_mp.max(0) as u64,
                     auto: auto.status(),
                     guardian: auto.guardian_summary(),
+                    guild_quests: auto.guild_quest_lines(),
                     real_players: nearby_players.len(),
                     npcs: world.npc_count(),
                     gm_near,
@@ -2076,6 +2320,10 @@ fn main() -> Result<()> {
                     ping_rtt,
                     ping_jitter,
                     ping_loss,
+                    transport_bridge,
+                    relay_addr: relay_addr.clone(),
+                    exitlag_up,
+                    exitlag_mode: exitlag_mode.clone(),
                     pos_x: me.x,
                     pos_y: me.y,
                     pos_z: me.z,
@@ -2155,6 +2403,7 @@ fn main() -> Result<()> {
                     | "watch" | "timer" | "roster" | "grep" | "parcel" | "colis"
                     | "inactifs" | "inactives" | "menage" | "bbuy" | "broker"
                     | "netcsv" | "netexport"
+                    | "raw" | "send" | "packet"
             );
             let reply_packet: Option<(&'static str, tera_protocol::Object)> = if admin_only && access != Access::Admin {
                 reply("desole, cette commande est reservee aux admins".to_string())
@@ -2169,11 +2418,40 @@ fn main() -> Result<()> {
                     "slot" | "machine" | "jackpot" => reply(fun::slot()),
                     "fortune" | "cookie" => reply(fun::fortune()),
                     "fun" | "jeux" => reply(fun::help()),
+                    "raw" | "send" | "packet" => {
+                        let mut parts = argument.split_whitespace();
+                        match parts.next() {
+                            Some(op_str) => {
+                                let opcode = op_str
+                                    .strip_prefix("0x")
+                                    .or_else(|| op_str.strip_prefix("0X"))
+                                    .and_then(|h| u16::from_str_radix(h, 16).ok())
+                                    .or_else(|| op_str.parse::<u16>().ok())
+                                    .or_else(|| opcodes.code(&op_str.to_uppercase()));
+                                match opcode {
+                                    Some(opcode) => {
+                                        let hex: String = parts.collect::<Vec<_>>().join("");
+                                        let payload = decode_hex(&hex);
+                                        let total = (4 + payload.len()) as u16;
+                                        let mut bytes = Vec::with_capacity(4 + payload.len());
+                                        bytes.extend_from_slice(&total.to_le_bytes());
+                                        bytes.extend_from_slice(&opcode.to_le_bytes());
+                                        bytes.extend_from_slice(&payload);
+                                        let label = opcodes.name(opcode).unwrap_or("RAW").to_string();
+                                        send_raw(&mut stream, &mut enc, &registry, &label, bytes, t0)?;
+                                        reply(format!("sent {label} (op {opcode}, {} payload bytes)", payload.len()))
+                                    }
+                                    None => reply(format!("unknown opcode: {op_str}")),
+                                }
+                            }
+                            None => reply("usage: @raw <opcode|name> <hex payload>".to_string()),
+                        }
+                    }
                     "salut" | "greet" | "salue" => {
                         if !cli.salute {
-                            reply("salut desactive (lance avec --salute)".to_string())
+                            reply("salute disabled (run with --salute)".to_string())
                         } else if world.player.game_id == 0 {
-                            reply("pas encore en jeu".to_string())
+                            reply("not in game yet".to_string())
                         } else {
                             let loc = bot_pos.unwrap_or([world.player.location.x, world.player.location.y, world.player.location.z]);
                             let arg = argument.trim();
@@ -2204,7 +2482,7 @@ fn main() -> Result<()> {
                     }
                     "bbuy" | "broker" => {
                         if broker.is_none() {
-                            reply("broker-buy desactive (lance avec --broker)".to_string())
+                            reply("broker-buy disabled (run with --broker)".to_string())
                         } else {
                             let mut sub = argument.split_whitespace();
                             let head = sub.next().unwrap_or("");
@@ -2216,7 +2494,7 @@ fn main() -> Result<()> {
                                         .collect();
                                     lines.sort();
                                     lines.truncate(25);
-                                    reply(if lines.is_empty() { "aucun PNJ proche".to_string() } else { lines.join(" | ") })
+                                    reply(if lines.is_empty() { "no NPC nearby".to_string() } else { lines.join(" | ") })
                                 }
                                 "open" => {
                                     let ctype = sub.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(28);
@@ -2232,7 +2510,7 @@ fn main() -> Result<()> {
                                             }
                                             reply(format!("C_REQUEST_CONTRACT type={ctype} value={value} target={target} envoye, scan relance"))
                                         }
-                                        None => reply("echec construction C_REQUEST_CONTRACT (opcode absent ?)".to_string()),
+                                        None => reply("failed to build C_REQUEST_CONTRACT (opcode missing?)".to_string()),
                                     }
                                 }
                                 "contact" => match sub.next().and_then(|s| s.parse::<u64>().ok()) {
@@ -2288,7 +2566,7 @@ fn main() -> Result<()> {
                             reply("usage: goto x y".to_string())
                         }
                     }
-                    "stop" => { move_target = None; follow_id = None; auto_follow = false; reply("stop (suivi auto off, 'follow' pour reprendre)".to_string()) }
+                    "stop" => { move_target = None; follow_id = None; auto_follow = false; reply("stop (auto-follow off, 'follow' to resume)".to_string()) }
                     "invite" | "inviter" | "grp" | "groupe" | "party" => {
                         let who = who_default(&argument);
                         let request = tera_protocol::Object::new()
@@ -2310,9 +2588,9 @@ fn main() -> Result<()> {
                                 if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_CHANGE_PARTY_MANAGER", &manager, t0)? {
                                     break 'session;
                                 }
-                                reply("je te passe le lead du groupe".to_string())
+                                reply("passing you the group lead".to_string())
                             }
-                            None => reply("je ne te trouve pas dans le groupe (invite-toi d'abord)".to_string()),
+                            None => reply("I can't find you in the group (invite yourself first)".to_string()),
                         }
                     }
                     "leave" | "leaveparty" | "quitgrp" | "quitgroupe" => {
@@ -2320,7 +2598,7 @@ fn main() -> Result<()> {
                         if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_LEAVE_PARTY", &leave, t0)? {
                             break 'session;
                         }
-                        reply("j'ai quitte tout groupe".to_string())
+                        reply("I left every group".to_string())
                     }
                     "testheal" | "castheal" | "testh" => {
                         let target_id = match &target {
@@ -2328,7 +2606,7 @@ fn main() -> Result<()> {
                             _ => None,
                         }.or_else(|| heal.first_target()).unwrap_or(0);
                         if target_id == 0 {
-                            reply("je ne te vois pas encore (bouge un peu pour spawn)".to_string())
+                            reply("I don't see you yet (move a bit to spawn)".to_string())
                         } else {
                             heal.set_self(bot_pos, player_w);
                             heal.set_moving(move_target.is_some() || follow_id.is_some());
@@ -2348,11 +2626,11 @@ fn main() -> Result<()> {
                                     break 'session;
                                 }
                                 reply(match choice {
-                                    Some(n) => format!("je contacte le portail, bouton {n}"),
-                                    None => "je contacte le portail (dis 'enter N' pour choisir dans le menu)".to_string(),
+                                    Some(n) => format!("contacting the portal, button {n}"),
+                                    None => "contacting the portal (say 'enter N' to pick from the menu)".to_string(),
                                 })
                             }
-                            None => reply("je ne vois pas de portail (Teleportal) ; rapproche-toi du teleporteur du donjon".to_string()),
+                            None => reply("I don't see a portal (Teleportal); get closer to the dungeon teleporter".to_string()),
                         }
                     }
                     "say" => {
@@ -2417,7 +2695,7 @@ fn main() -> Result<()> {
                     }
                     "ping" => reply(match ping_rtt {
                         Some(rtt) => format!("ping {rtt}ms (jitter {ping_jitter}ms){}", if ping_loss { " perte de paquets" } else { "" }),
-                        None => "ping indisponible".to_string(),
+                        None => "ping unavailable".to_string(),
                     }),
                     "guild" | "guilde" => {
                         if guild_info.name.is_empty() {
@@ -2441,7 +2719,7 @@ fn main() -> Result<()> {
                             match guild_members.get(&who) {
                                 Some(m) if m.online => reply(format!("{} ({} niv.{}) en ligne, {}", m.name, class_name(m.class), m.level, zone_names.label(m.zone))),
                                 Some(m) => reply(format!("{} ({} niv.{}) hors ligne", m.name, class_name(m.class), m.level)),
-                                None => reply(format!("{who} n'est pas dans la guilde")),
+                                None => reply(format!("{who} is not in the guild")),
                             }
                         }
                     }
@@ -2451,7 +2729,7 @@ fn main() -> Result<()> {
                             Some((target, body)) if !body.trim().is_empty() => {
                                 let from = if default_who.is_empty() { "anonyme".to_string() } else { default_who.clone() };
                                 let count = state.add_mail(target, &from, body.trim());
-                                reply(format!("message garde pour {target} (il l'aura a sa prochaine connexion) [{count} en attente]"))
+                                reply(format!("message saved for {target} (they'll get it on their next connection) [{count} pending]"))
                             }
                             _ => reply("usage: mail <pseudo> <message>".to_string()),
                         }
@@ -2461,7 +2739,7 @@ fn main() -> Result<()> {
                         if who.is_empty() {
                             reply("usage: seen <pseudo>".to_string())
                         } else if guild_members.get(&who.to_lowercase()).map(|m| m.online).unwrap_or(false) {
-                            reply(format!("{who} est en ligne la"))
+                            reply(format!("{who} is online now"))
                         } else {
                             match state.seen_ago(who) {
                                 Some(secs) => reply(format!("{who} vu {}", services::ago(secs))),
@@ -2474,15 +2752,15 @@ fn main() -> Result<()> {
                         let mut parts = argument.split_whitespace();
                         match parts.next().unwrap_or("list") {
                             "add" => match parts.next() {
-                                Some(n) => reply(if state.watch_add(n) { format!("{n} ajoute a la watchlist") } else { format!("{n} y est deja") }),
+                                Some(n) => reply(if state.watch_add(n) { format!("{n} added to the watchlist") } else { format!("{n} is already there") }),
                                 None => reply("usage: watch add <pseudo>".to_string()),
                             },
                             "del" | "rm" => match parts.next() {
-                                Some(n) => reply(if state.watch_del(n) { format!("{n} retire de la watchlist") } else { format!("{n} n'y etait pas") }),
+                                Some(n) => reply(if state.watch_del(n) { format!("{n} removed from the watchlist") } else { format!("{n} n'y etait pas") }),
                                 None => reply("usage: watch del <pseudo>".to_string()),
                             },
                             "list" | "" => reply(if state.watch.is_empty() { "watchlist vide".to_string() } else { format!("watchlist : {}", state.watch.join(", ")) }),
-                            other => reply(format!("usage: watch add|del|list (recu '{other}')")),
+                            other => reply(format!("usage: watch add|del|list (got '{other}')")),
                         }
                     }
                     "timer" => {
@@ -2497,7 +2775,7 @@ fn main() -> Result<()> {
                                     reply("usage: timer add <nom> <dans_min> [repeat_min] [rappel_min]".to_string())
                                 } else {
                                     state.timer_add(name, mins * 60, repeat * 60, lead * 60);
-                                    reply(format!("minuteur '{name}' dans {mins}min{}", if repeat > 0 { format!(", repete toutes les {repeat}min") } else { String::new() }))
+                                    reply(format!("minuteur '{name}' dans {mins}min{}", if repeat > 0 { format!(", repeats every {repeat}min") } else { String::new() }))
                                 }
                             }
                             "del" | "rm" => match parts.next() {
@@ -2505,7 +2783,7 @@ fn main() -> Result<()> {
                                 None => reply("usage: timer del <nom>".to_string()),
                             },
                             "list" | "" => reply(state.timers_summary()),
-                            other => reply(format!("usage: timer add|del|list (recu '{other}')")),
+                            other => reply(format!("usage: timer add|del|list (got '{other}')")),
                         }
                     }
                     "roster" | "export" => {
@@ -2526,7 +2804,7 @@ fn main() -> Result<()> {
                                 if let Some(tx) = &discord { let _ = tx.send(format!("Roster {}:\n```\n{}```", guild_info.name, &body[..body.len().min(1800)])); }
                                 reply(format!("roster exporte dans roster.txt ({} membres)", guild_members.len()))
                             }
-                            Err(e) => reply(format!("echec export roster : {e}")),
+                            Err(e) => reply(format!("roster export failed: {e}")),
                         }
                     }
                     "grep" | "cherche-chat" => {
@@ -2538,7 +2816,7 @@ fn main() -> Result<()> {
                                 Some(content) => {
                                     let hits: Vec<&str> = content.lines().filter(|l| l.to_lowercase().contains(&needle)).collect();
                                     if hits.is_empty() {
-                                        reply(format!("aucune ligne avec '{needle}'"))
+                                        reply(format!("no line with '{needle}'"))
                                     } else {
                                         let total = hits.len();
                                         let tail: Vec<String> = hits.iter().rev().take(5).rev().map(|s| s.to_string()).collect();
@@ -2613,7 +2891,7 @@ fn main() -> Result<()> {
                     "autostatus" | "ainfo" => reply(auto.status()),
                     "gm" | "gms" => {
                         if gm_alerted.is_empty() {
-                            reply("aucun GM detecte pour l'instant".to_string())
+                            reply("no GM detected for now".to_string())
                         } else {
                             let now = Instant::now();
                             let mut list: Vec<String> = gm_alerted
@@ -2653,7 +2931,7 @@ fn main() -> Result<()> {
                                     if member.contribution > 0 { format!(" - contrib {}", member.contribution) } else { String::new() },
                                     if member.note.is_empty() { String::new() } else { format!(" - note: {}", member.note) },
                                 )),
-                                None => reply(format!("{} n'est pas dans la guilde (ou liste pas encore recue)", argument.trim())),
+                                None => reply(format!("{} is not in the guild (or list not received yet)", argument.trim())),
                             }
                         }
                     }
@@ -2670,9 +2948,34 @@ fn main() -> Result<()> {
                                 }
                                 reply("claim guardian lance".to_string())
                             }
+                            "gqlist" | "gql" => {
+                                let lines = auto.guild_quest_lines();
+                                if lines.is_empty() {
+                                    reply("no guildquest tracked".to_string())
+                                } else {
+                                    reply(lines.join(" | "))
+                                }
+                            }
+                            "gqstart" | "gqs" | "gqfinish" | "gqf" => {
+                                match argument.split_whitespace().nth(1).and_then(|token| token.parse::<i64>().ok()) {
+                                    Some(id) => {
+                                        let now = Instant::now();
+                                        let out = if sub == "gqfinish" || sub == "gqf" {
+                                            auto.finish_guild_quest(id)
+                                        } else {
+                                            auto.start_guild_quest(id)
+                                        };
+                                        for (delay_ms, opcode_name, packet_object) in out.sends {
+                                            pending_sends.push((now + Duration::from_millis(delay_ms), opcode_name, packet_object));
+                                        }
+                                        reply(out.logs.join(" | "))
+                                    }
+                                    None => reply("usage: auto gqstart|gqfinish <questId>".to_string()),
+                                }
+                            }
                             other => match auto.toggle(other) {
                                 Some(status) => reply(status),
-                                None => reply("usage: auto vg|gq|gl|dc|gi|gc|status".to_string()),
+                                None => reply("usage: auto vg|gq|gl|dc|gi|gc|gqlist|gqstart <id>|gqfinish <id>|status".to_string()),
                             },
                         }
                     }
@@ -2766,7 +3069,7 @@ fn main() -> Result<()> {
                             })
                             .collect();
                         if rows.is_empty() {
-                            reply(format!("aucun membre inactif depuis plus de {days}j (parmi les hors-ligne connus)"))
+                            reply(format!("no member inactive for more than {days}d (among known offline)"))
                         } else {
                             rows.sort_by_key(|(secs, _)| std::cmp::Reverse(*secs));
                             let total = rows.len();
@@ -2777,7 +3080,7 @@ fn main() -> Result<()> {
                     }
                     "boss" | "boss-list" => {
                         if spawned_bosses.is_empty() {
-                            reply("aucun boss/marchand suivi en vue".to_string())
+                            reply("no tracked boss/merchant in sight".to_string())
                         } else {
                             let mut list: Vec<(u64, String)> = spawned_bosses
                                 .values()
@@ -2821,12 +3124,12 @@ fn main() -> Result<()> {
                     }
                     "parcel" | "colis" => {
                         if !cli.auto_parcel {
-                            reply("auto-collecte des colis desactivee (--auto-parcel)".to_string())
+                            reply("parcel auto-collect disabled (--auto-parcel)".to_string())
                         } else if opcodes.code("C_LIST_PARCEL").is_none() {
-                            reply("opcode colis indisponible sur ce serveur".to_string())
+                            reply("parcel opcode unavailable on this server".to_string())
                         } else {
                             last_parcel = Instant::now() - Duration::from_secs(3600);
-                            reply("verification de la boite aux colis lancee".to_string())
+                            reply("parcel mailbox check started".to_string())
                         }
                     }
                     "help" | "aide" => {
@@ -2959,7 +3262,11 @@ fn main() -> Result<()> {
             }
         }
         let read = match stream.read(&mut buf) {
-            Ok(0) => { logln!("[{:7.3}] serveur a ferme", t0.elapsed().as_secs_f64()); break }
+            Ok(0) => {
+                logln!("[{:7.3}] server closed", t0.elapsed().as_secs_f64());
+                disconnect_cause = "server END (read 0 bytes, clean close on server side)".to_string();
+                break;
+            }
             Ok(n) => { last_recv = Instant::now(); n }
             Err(e)
                 if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
@@ -2986,7 +3293,11 @@ fn main() -> Result<()> {
                     }
                 }
                 if last_recv.elapsed() > inactivity_limit {
-                    logln!("[{:7.3}] serveur muet {}s, on coupe", t0.elapsed().as_secs_f64(), inactivity_limit.as_secs());
+                    logln!("[{:7.3}] server silent {}s, disconnecting", t0.elapsed().as_secs_f64(), inactivity_limit.as_secs());
+                    disconnect_cause = format!(
+                        "inactivity: no packet received for {}s (bot-side timeout, server silent)",
+                        last_recv.elapsed().as_secs()
+                    );
                     break 'session;
                 }
                 if in_world && last_keepalive.elapsed() > keepalive_interval {
@@ -3010,12 +3321,40 @@ fn main() -> Result<()> {
                 }
                 continue;
             }
-            Err(e) => { logln!("[{:7.3}] lecture: {e}", t0.elapsed().as_secs_f64()); break }
+            Err(e) => {
+                logln!("[{:7.3}] lecture: {e}", t0.elapsed().as_secs_f64());
+                disconnect_cause = format!("socket read error: {:?} ({e})", e.kind());
+                break;
+            }
         };
         dec.apply(&mut buf[..read]);
         packets.push(&buf[..read]);
         while let Some(packet) = packets.take_packet() {
             let name = opcodes.name(packet.opcode).unwrap_or("INCONNU").to_string();
+            let stamp = t0.elapsed().as_secs_f64();
+            recent_packets.push_back((stamp, name.clone(), packet.body.len()));
+            if recent_packets.len() > 32 {
+                recent_packets.pop_front();
+            }
+            if let Some(hint) = disconnect_hint(&name) {
+                let mut detail = hint.to_string();
+                if let Some(message) = registry
+                    .get(&name)
+                    .and_then(|def| tera_protocol::value::read(def, &packet.encode()).ok())
+                    .and_then(|object| {
+                        object
+                            .get("message")
+                            .and_then(tera_protocol::Value::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    if !message.is_empty() {
+                        detail = format!("{detail} | message=\"{message}\"");
+                    }
+                }
+                logln!("[{stamp:7.3}] cause possible de coupure: {name} -> {detail}");
+                last_suspicious = Some((stamp, name.clone(), detail));
+            }
             show("<-", t0, &name, packet.opcode, &packet.body, &registry, &packet.encode());
             if cli.auto_gen_defs && registry.get(&name).is_none() {
                 let gen_name = if name == "INCONNU" {
@@ -3047,9 +3386,9 @@ fn main() -> Result<()> {
                                 None => greet::build_with(loc, player_w, false),
                             };
                             send_raw(&mut stream, &mut enc, &registry, "C_START_INSTANCE_SKILL", packet, t0)?;
-                            logln!("[{:7.3}] salut : joueur (gid {actor}) a salue le bot -> salut rendu", t0.elapsed().as_secs_f64());
+                            logln!("[{:7.3}] salute: player (gid {actor}) saluted the bot -> salute returned", t0.elapsed().as_secs_f64());
                             if let Some(h) = &ui {
-                                h.act("salut rendu a un joueur".to_string());
+                                h.act("salute returned to a player".to_string());
                             }
                         }
                     }
@@ -3062,7 +3401,7 @@ fn main() -> Result<()> {
                     "S_NPC_MENU_SELECT" => registry.get(&name).and_then(|def| tera_protocol::value::read(def, &packet.encode()).ok()).map(|obj| {
                         let ctype = obj.get("type").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
                         let mut o = broker::BrokerOut::default();
-                        o.messages.push(format!("S_NPC_MENU_SELECT type={ctype} (28=broker) -> le serveur ouvre un service"));
+                        o.messages.push(format!("S_NPC_MENU_SELECT type={ctype} (28=broker) -> server opens a service"));
                         if ctype == 28 {
                             let restart = b.restart_scan();
                             o.packets = restart.packets;
@@ -3078,7 +3417,7 @@ fn main() -> Result<()> {
                                 o.packets.push(broker::OutPacket { name: "C_DIALOG_EVENT", bytes: broker::build_dialog_event(ev, id, 0) });
                                 o.packets.push(broker::OutPacket { name: "C_DIALOG", bytes: broker::build_dialog_select(sel, id, 1) });
                                 o.packets.push(broker::OutPacket { name: "C_DIALOG_EVENT", bytes: broker::build_dialog_event(ev, id, 2) });
-                                o.messages.push(format!("dialogue broker (id {id}) -> selection option broker, scan"));
+                                o.messages.push(format!("broker dialog (id {id}) -> selecting broker option, scan"));
                                 o.packets.extend(b.restart_scan().packets);
                             }
                             _ => o.messages.push(format!("S_DIALOG id={id} mais opcodes dialogue absents")),
@@ -3161,6 +3500,9 @@ fn main() -> Result<()> {
                                     let game_id = object.get("gameId").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
                                     if game_id != 0 {
                                         user_locs.insert(game_id, *loc);
+                                        if let Some(player) = nearby_players.get_mut(&game_id) {
+                                            player.location = tera_world::Vec3 { x: loc[0], y: loc[1], z: loc[2] };
+                                        }
                                     }
                                 }
                             }
@@ -3256,7 +3598,7 @@ fn main() -> Result<()> {
                                                 }
                                             }
                                             if state.is_watched(user) {
-                                                let alert = format!("watchlist : {user} est apparu pres du bot (zone {})", world.player.zone);
+                                                let alert = format!("watchlist: {user} appeared near the bot (zone {})", world.player.zone);
                                                 if send_alert(&mut stream, &mut enc, &registry, &opcodes, t0, &ui, &discord, &admin_names, &online_admins, my_server_id, tui::LogKind::Watch, &alert)? {
                                                     break 'session;
                                                 }
@@ -3272,7 +3614,7 @@ fn main() -> Result<()> {
                                         if fresh {
                                             gm_alerted.insert(user.to_string(), now);
                                             let alert = format!(
-                                                "ALERTE GM : {user} a proximite du bot{} (zone {})",
+                                                "GM ALERT: {user} near the bot{} (zone {})",
                                                 if gm_invisible { " [INVISIBLE]" } else { "" },
                                                 world.player.zone
                                             );
@@ -3357,9 +3699,10 @@ fn main() -> Result<()> {
                         break 'session;
                     }
                 }
-                "S_LIST_PARCEL_EX" if cli.auto_parcel => {
+                "S_LIST_PARCEL_EX" if cli.auto_parcel && parcel_active => {
                     if let Some(definition) = registry.get("S_LIST_PARCEL_EX") {
                         if let Ok(object) = tera_protocol::value::read(definition, &packet.encode()) {
+                            let mut claimable = 0u32;
                             if let Some(tera_protocol::Value::Array(messages)) = object.get("messages") {
                                 for parcel in messages {
                                     let id = parcel.get("id").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
@@ -3368,6 +3711,7 @@ fn main() -> Result<()> {
                                     if id == 0 || cod > 0 || status == 2 {
                                         continue;
                                     }
+                                    claimable += 1;
                                     let sender = parcel.get("sender").and_then(tera_protocol::Value::as_str).unwrap_or("?").to_string();
                                     let subject = parcel.get("subject").and_then(tera_protocol::Value::as_str).unwrap_or("").to_string();
                                     let money = parcel.get("attachedMoney").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
@@ -3386,12 +3730,6 @@ fn main() -> Result<()> {
                                     if money > 0 { parts.push(format!("{} or", money / 10_000)); }
                                     parts.extend(items);
                                     let content = if parts.is_empty() { "message".to_string() } else { parts.join(", ") };
-                                    let recv = tera_protocol::Object::new()
-                                        .with("unk", tera_protocol::Value::Uint(0))
-                                        .with("id", tera_protocol::Value::Uint(id));
-                                    if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_RECV_PARCEL", &recv, t0)? {
-                                        break 'session;
-                                    }
                                     let msg = format!("colis recupere de {sender} : {content}{}", if subject.is_empty() { String::new() } else { format!(" ({subject})") });
                                     activity.log("colis", &msg);
                                     logln!("[{:7.3}] {msg}", t0.elapsed().as_secs_f64());
@@ -3399,6 +3737,43 @@ fn main() -> Result<()> {
                                     if let Some(tx) = &discord { let _ = tx.send(format!(":package: {msg}")); }
                                 }
                             }
+                            if claimable > 0 {
+                                let recv = tera_protocol::Object::new()
+                                    .with("unk1", tera_protocol::Value::Uint(1))
+                                    .with("unk2", tera_protocol::Value::Uint(0))
+                                    .with("id", tera_protocol::Value::Uint(parcel_contract_id as u64));
+                                if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_RECV_PARCEL_ALL", &recv, t0)? {
+                                    break 'session;
+                                }
+                            } else {
+                                let cancel = tera_protocol::Object::new()
+                                    .with("type", tera_protocol::Value::Int(PARCEL_CONTRACT_TYPE))
+                                    .with("id", tera_protocol::Value::Int(parcel_contract_id));
+                                if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_CANCEL_CONTRACT", &cancel, t0)? {
+                                    break 'session;
+                                }
+                                parcel_active = false;
+                            }
+                        }
+                    }
+                }
+                "S_RECV_PARCEL_ALL" if cli.auto_parcel && parcel_active => {
+                    parcel_rounds += 1;
+                    if parcel_rounds >= PARCEL_MAX_ROUNDS {
+                        let cancel = tera_protocol::Object::new()
+                            .with("type", tera_protocol::Value::Int(PARCEL_CONTRACT_TYPE))
+                            .with("id", tera_protocol::Value::Int(parcel_contract_id));
+                        if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_CANCEL_CONTRACT", &cancel, t0)? {
+                            break 'session;
+                        }
+                        parcel_active = false;
+                    } else {
+                        let req = tera_protocol::Object::new()
+                            .with("unk1", tera_protocol::Value::Uint(0))
+                            .with("page", tera_protocol::Value::Uint(0))
+                            .with("filter", tera_protocol::Value::Uint(0));
+                        if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_LIST_PARCEL", &req, t0)? {
+                            break 'session;
                         }
                     }
                 }
@@ -3452,7 +3827,7 @@ fn main() -> Result<()> {
                         if let Some(chosen) = chosen {
                             selected = true;
                             bot_name = chosen.1.clone();
-                            logln!("[{:7.3}] selection du perso \"{}\" (id {})", t0.elapsed().as_secs_f64(), chosen.1, chosen.0);
+                            logln!("[{:7.3}] selecting character \"{}\" (id {})", t0.elapsed().as_secs_f64(), chosen.1, chosen.0);
                             let select = tera_protocol::Object::new()
                                 .with("id", tera_protocol::Value::Int(chosen.0 as i64))
                                 .with("unk", tera_protocol::Value::Uint(0));
@@ -3460,7 +3835,7 @@ fn main() -> Result<()> {
                                 break 'session;
                             }
                         } else {
-                            logln!("[{:7.3}] aucun perso a selectionner", t0.elapsed().as_secs_f64());
+                            logln!("[{:7.3}] no character to select", t0.elapsed().as_secs_f64());
                         }
                     }
                 }
@@ -3493,7 +3868,7 @@ fn main() -> Result<()> {
                     if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_LOAD_TOPO_FIN", &empty, t0)? {
                         break 'session;
                     }
-                    logln!("[{:7.3}] >>> ENTRE DANS LE MONDE <<<", t0.elapsed().as_secs_f64());
+                    logln!("[{:7.3}] >>> ENTERED THE WORLD <<<", t0.elapsed().as_secs_f64());
                     let now = Instant::now();
                     for (delay_ms, opcode_name, packet_object) in auto.set_zone(world.player.zone.max(0) as u32).sends {
                         pending_sends.push((now + Duration::from_millis(delay_ms), opcode_name, packet_object));
@@ -3524,7 +3899,7 @@ fn main() -> Result<()> {
                             if cli.watchdog_zone && watchdog_zone_prev != -1 && zone != watchdog_zone_prev {
                                 let ordered = last_enter.map(|t| t.elapsed() < Duration::from_secs(20)).unwrap_or(false);
                                 if !ordered {
-                                    let alert = format!("ALERTE : le bot a change de zone sans ordre ({watchdog_zone_prev} -> {zone}) ; teleporte/kick ?");
+                                    let alert = format!("ALERT: bot changed zone without command ({watchdog_zone_prev} -> {zone}); teleported/kicked?");
                                     if send_alert(&mut stream, &mut enc, &registry, &opcodes, t0, &ui, &discord, &admin_names, &online_admins, my_server_id, tui::LogKind::Zone, &alert)? {
                                         break 'session;
                                     }
@@ -3567,28 +3942,41 @@ fn main() -> Result<()> {
                             let contract_type = object.get("type").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
                             let contract_id = object.get("id").and_then(tera_protocol::Value::as_uint).unwrap_or(0);
                             let sender_name = object.get("senderName").and_then(tera_protocol::Value::as_str).unwrap_or("").to_string();
-                            let is_party = contract_type as i64 == invite_type;
-                            if cli.refuse_trade_duel && !is_party {
-                                logln!(
-                                    "[{:7.3}] S_REQUEST_CONTRACT type={contract_type} de {sender_name:?} -> C_REJECT_CONTRACT (trade/duel refuse)",
-                                    t0.elapsed().as_secs_f64()
-                                );
-                                let reject = tera_protocol::Object::new()
-                                    .with("type", tera_protocol::Value::Int(contract_type as i64))
-                                    .with("id", tera_protocol::Value::Int(contract_id as i64));
-                                if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_REJECT_CONTRACT", &reject, t0)? {
-                                    break 'session;
+                            if contract_type as i64 == PARCEL_CONTRACT_TYPE {
+                                if parcel_active {
+                                    parcel_contract_id = contract_id as i64;
+                                    let req = tera_protocol::Object::new()
+                                        .with("unk1", tera_protocol::Value::Uint(0))
+                                        .with("page", tera_protocol::Value::Uint(0))
+                                        .with("filter", tera_protocol::Value::Uint(0));
+                                    if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_LIST_PARCEL", &req, t0)? {
+                                        break 'session;
+                                    }
                                 }
                             } else {
-                                logln!(
-                                    "[{:7.3}] S_REQUEST_CONTRACT type={contract_type} id={contract_id} sender={sender_name:?} -> C_ACCEPT_CONTRACT",
-                                    t0.elapsed().as_secs_f64()
-                                );
-                                let accept = tera_protocol::Object::new()
-                                    .with("type", tera_protocol::Value::Int(contract_type as i64))
-                                    .with("id", tera_protocol::Value::Int(contract_id as i64));
-                                if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_ACCEPT_CONTRACT", &accept, t0)? {
-                                    break 'session;
+                                let is_party = contract_type as i64 == invite_type;
+                                if cli.refuse_trade_duel && !is_party {
+                                    logln!(
+                                        "[{:7.3}] S_REQUEST_CONTRACT type={contract_type} de {sender_name:?} -> C_REJECT_CONTRACT (trade/duel refuse)",
+                                        t0.elapsed().as_secs_f64()
+                                    );
+                                    let reject = tera_protocol::Object::new()
+                                        .with("type", tera_protocol::Value::Int(contract_type as i64))
+                                        .with("id", tera_protocol::Value::Int(contract_id as i64));
+                                    if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_REJECT_CONTRACT", &reject, t0)? {
+                                        break 'session;
+                                    }
+                                } else {
+                                    logln!(
+                                        "[{:7.3}] S_REQUEST_CONTRACT type={contract_type} id={contract_id} sender={sender_name:?} -> C_ACCEPT_CONTRACT",
+                                        t0.elapsed().as_secs_f64()
+                                    );
+                                    let accept = tera_protocol::Object::new()
+                                        .with("type", tera_protocol::Value::Int(contract_type as i64))
+                                        .with("id", tera_protocol::Value::Int(contract_id as i64));
+                                    if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_ACCEPT_CONTRACT", &accept, t0)? {
+                                        break 'session;
+                                    }
                                 }
                             }
                         }
@@ -3685,7 +4073,7 @@ fn main() -> Result<()> {
                                         if reactive_send(&mut stream, &mut enc, &registry, &opcodes, "C_CHAT", &notify, t0)? {
                                             break 'session;
                                         }
-                                        logln!("[{:7.3}] DM de {sender} relaye en guilde (aucun admin en ligne)", t0.elapsed().as_secs_f64());
+                                        logln!("[{:7.3}] DM from {sender} relayed to guild (no admin online)", t0.elapsed().as_secs_f64());
                                     } else if cli.whisper_relay != "off" {
                                         logln!("[{:7.3}] DM de {sender} relaye aux admins en ligne", t0.elapsed().as_secs_f64());
                                     }
@@ -3778,7 +4166,7 @@ fn main() -> Result<()> {
                                         }
                                     }
                                     if state.is_watched(&member_name) {
-                                        let alert = format!("watchlist : {member_name} vient de se connecter");
+                                        let alert = format!("watchlist: {member_name} just connected");
                                         if send_alert(&mut stream, &mut enc, &registry, &opcodes, t0, &ui, &discord, &admin_names, &online_admins, my_server_id, tui::LogKind::Watch, &alert)? {
                                             break 'session;
                                         }
@@ -3805,7 +4193,7 @@ fn main() -> Result<()> {
                 "S_SHOW_DEAD_UI" => {
                     session_stats.on_death();
                     activity.log("mort", &zone_names.label(world.player.zone as i64));
-                    let alert = format!("le bot est mort (zone {})", world.player.zone);
+                    let alert = format!("the bot died (zone {})", world.player.zone);
                     if send_alert(&mut stream, &mut enc, &registry, &opcodes, t0, &ui, &discord, &admin_names, &online_admins, my_server_id, tui::LogKind::Death, &alert)? {
                         break 'session;
                     }
@@ -3820,6 +4208,7 @@ fn main() -> Result<()> {
                 "S_RETURN_TO_LOBBY" => {
                     auto.on_leave_game();
                     in_world = false;
+                    parcel_active = false;
                     online_admins.clear();
                     nearby_players.clear();
                 }
@@ -3832,10 +4221,50 @@ fn main() -> Result<()> {
     }
     broker_open_tried = false;
     broker_dialog_sent = false;
+    if !user_quit {
+        if disconnect_cause.is_empty() {
+            disconnect_cause = "break on write or network reset (no clean END)".to_string();
+        }
+        let uptime = session_start.elapsed();
+        let silence = last_recv.elapsed();
+        let zone_label = zone_names.label(world.player.zone as i64);
+        let ping = match ping_rtt {
+            Some(rtt) => format!("{rtt}ms jitter={ping_jitter}ms loss={ping_loss}"),
+            None => "n/a".to_string(),
+        };
+        let suspect = match &last_suspicious {
+            Some((ts, name, detail)) => {
+                format!("{name} (il y a {:.1}s) : {detail}", stamp_delta(*ts, t0))
+            }
+            None => "no suspicious server packet".to_string(),
+        };
+        let tail: Vec<String> = recent_packets
+            .iter()
+            .rev()
+            .take(8)
+            .map(|(ts, name, len)| format!("{name}(-{:.1}s,{len}o)", stamp_delta(*ts, t0)))
+            .collect();
+        logln!("[{:7.3}] --- DECONNEXION ---", t0.elapsed().as_secs_f64());
+        logln!("           cause immediate : {disconnect_cause}");
+        logln!(
+            "           session={} silence={} in_world={in_world} zone={zone_label} ping={ping}",
+            human_duration(uptime.as_secs()),
+            human_duration(silence.as_secs())
+        );
+        logln!("           server signal  : {suspect}");
+        logln!("           derniers paquets : {}", tail.join(" "));
+        let detail = format!(
+            "cause={disconnect_cause}; session={}; silence={}; in_world={in_world}; zone={zone_label}; ping={ping}; suspect={suspect}; recents=[{}]",
+            human_duration(uptime.as_secs()),
+            human_duration(silence.as_secs()),
+            tail.join(", ")
+        );
+        activity.log("deconnexion", &detail);
+    }
     if user_quit || !cli.reconnect {
         break 'reconnect;
     }
-    logln!("[{:7.3}] session terminee, reconnexion automatique", t0.elapsed().as_secs_f64());
+    logln!("[{:7.3}] session ended, auto-reconnecting", t0.elapsed().as_secs_f64());
     if disconnected_since.is_none() {
         disconnected_since = Some(Instant::now());
     }

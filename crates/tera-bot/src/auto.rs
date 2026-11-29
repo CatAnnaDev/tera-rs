@@ -33,6 +33,24 @@ pub struct AutoOut {
     pub logs: Vec<String>,
 }
 
+#[derive(Clone)]
+pub struct QuestTarget {
+    pub completed: i64,
+    pub total: i64,
+}
+
+#[derive(Clone)]
+pub struct QuestProgress {
+    pub quest: i64,
+    pub targets: Vec<QuestTarget>,
+}
+
+impl QuestProgress {
+    fn done(&self) -> bool {
+        !self.targets.is_empty() && self.targets.iter().all(|target| target.completed >= target.total)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Guardian {
     points: u32,
@@ -73,6 +91,7 @@ const CLAIM_MAX_ATTEMPTS: u32 = 6;
 
 pub struct AutoBot {
     pub cfg: AutoConfig,
+    guild_quest_progress: Vec<QuestProgress>,
     guild_quests_in_progress: HashSet<i64>,
     pending_vanguard: Vec<i64>,
     guardian: Option<Guardian>,
@@ -87,6 +106,7 @@ impl AutoBot {
     pub fn new(cfg: AutoConfig) -> Self {
         Self {
             cfg,
+            guild_quest_progress: Vec::new(),
             guild_quests_in_progress: HashSet::new(),
             pending_vanguard: Vec::new(),
             guardian: None,
@@ -147,6 +167,42 @@ impl AutoBot {
         }
     }
 
+    pub fn guild_quest_lines(&self) -> Vec<String> {
+        self.guild_quest_progress
+            .iter()
+            .map(|quest| {
+                let parts: Vec<String> = quest
+                    .targets
+                    .iter()
+                    .map(|target| format!("{}/{}", target.completed, target.total))
+                    .collect();
+                format!("GQ {}{}: {}", quest.quest, if quest.done() { " [OK]" } else { "" }, parts.join(", "))
+            })
+            .collect()
+    }
+
+    pub fn start_guild_quest(&self, quest: i64) -> AutoOut {
+        let mut out = AutoOut::default();
+        out.sends.push((
+            0,
+            "C_REQUEST_START_GUILD_QUEST",
+            Object::new().with("questId", Value::Int(quest)),
+        ));
+        out.logs.push(format!("guildquest {quest} demarrage force"));
+        out
+    }
+
+    pub fn finish_guild_quest(&self, quest: i64) -> AutoOut {
+        let mut out = AutoOut::default();
+        out.sends.push((
+            0,
+            "C_REQUEST_FINISH_GUILD_QUEST",
+            Object::new().with("quest", Value::Int(quest)),
+        ));
+        out.logs.push(format!("guildquest {quest} fin forcee"));
+        out
+    }
+
     pub fn set_zone(&mut self, zone: u32) -> AutoOut {
         let mut out = AutoOut::default();
         if self.is_battleground(zone) {
@@ -173,6 +229,7 @@ impl AutoBot {
     }
 
     pub fn on_leave_game(&mut self) {
+        self.guild_quest_progress.clear();
         self.guild_quests_in_progress.clear();
         self.pending_vanguard.clear();
         self.guardian = None;
@@ -240,9 +297,6 @@ impl AutoBot {
     }
 
     fn observe_guild_quest(&mut self, object: &Object, out: &mut AutoOut) {
-        if !self.cfg.guild_quest {
-            return;
-        }
         let quest = object.get("quest").and_then(Value::as_int).unwrap_or(0);
         let targets = match object.get("targets") {
             Some(Value::Array(list)) => list,
@@ -251,11 +305,22 @@ impl AutoBot {
         if targets.is_empty() {
             return;
         }
-        let all_done = targets.iter().all(|target| {
-            let completed = target.get("completed").and_then(Value::as_int).unwrap_or(0);
-            let total = target.get("total").and_then(Value::as_int).unwrap_or(-1);
-            completed == total
-        });
+        let parsed: Vec<QuestTarget> = targets
+            .iter()
+            .map(|target| QuestTarget {
+                completed: target.get("completed").and_then(Value::as_int).unwrap_or(0),
+                total: target.get("total").and_then(Value::as_int).unwrap_or(-1),
+            })
+            .collect();
+        let all_done = parsed.iter().all(|target| target.completed >= target.total);
+        match self.guild_quest_progress.iter_mut().find(|entry| entry.quest == quest) {
+            Some(entry) => entry.targets = parsed,
+            None => self.guild_quest_progress.push(QuestProgress { quest, targets: parsed }),
+        }
+
+        if !self.cfg.guild_quest {
+            return;
+        }
         if !all_done || self.guild_quests_in_progress.contains(&quest) {
             return;
         }

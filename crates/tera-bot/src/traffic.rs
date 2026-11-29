@@ -1,9 +1,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-#[derive(Clone, Copy, Default)]
+static UI_SINK: OnceLock<Sender<crate::tui::UiEvent>> = OnceLock::new();
+
+pub fn set_ui_sink(tx: Sender<crate::tui::UiEvent>) {
+    let _ = UI_SINK.set(tx);
+}
+
+#[derive(Clone, Copy, Default, Debug)]
 struct Counter {
     packets: u64,
     bytes: u64,
@@ -46,6 +53,14 @@ fn table() -> &'static Mutex<Traffic> {
 }
 
 pub fn record(incoming: bool, opcode: u16, name: &str, bytes: usize) {
+    if let Some(tx) = UI_SINK.get() {
+        let _ = tx.send(crate::tui::UiEvent::Packet {
+            incoming,
+            opcode,
+            name: name.to_string(),
+            len: bytes as u32,
+        });
+    }
     let len = bytes as u64;
     if incoming {
         IN_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +108,7 @@ pub fn record(incoming: bool, opcode: u16, name: &str, bytes: usize) {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct OpcodeRow {
     pub opcode: u16,
     pub name: String,
@@ -103,7 +118,7 @@ pub struct OpcodeRow {
     pub idle_ms: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct TrafficSnapshot {
     pub elapsed_s: f64,
     pub in_packets: u64,

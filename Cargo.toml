@@ -7,6 +7,8 @@ members = [
     "crates/tera-package",
     "crates/tera-protocol",
     "crates/tera-launcher",
+    "crates/tera-launcher-core",
+    "crates/tera-launcher-gui",
     "crates/tera-server",
     "crates/tera-mapper",
     "crates/tera-mod",
@@ -37,6 +39,7 @@ license = "MIT"
 
 [workspace.dependencies]
 tera-crypto = { path = "crates/tera-crypto" }
+tera-launcher-core = { path = "crates/tera-launcher-core" }
 tera-index = { path = "crates/tera-index" }
 tera-datacenter = { path = "crates/tera-datacenter" }
 tera-package = { path = "crates/tera-package" }
